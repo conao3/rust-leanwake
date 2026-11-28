@@ -286,7 +286,8 @@ for the default-result mutation of `summarize`.
 | `summarize` | 1 | 1 | 0 | 0 | 0 | 0 | 0 |
 | `failed` | 7 | 7 | 0 | 0 | 0 | 0 | 0 |
 
-`lake -d audit build --wfail` rejects a missing theorem, zero killed mutations,
+`make audit` (`lake -d audit build --wfail`) runs on the developer's machine after a
+change to a generated function or a theorem. It rejects a missing theorem, zero killed mutations,
 holes, and possibly vacuous hypotheses. Each generated function added to the Rust
 call path gets a useful theorem and an `#assay` line in the same change. The audit
 mutates the named function's body; the helper definitions keep their original
@@ -308,8 +309,8 @@ and generate through `build.rs`. The dev shell sets `LEANFRAN_CLI` to the compil
 from the pinned leanfran input. Add new `lean/` and `.leanfran/cache/` files before
 invoking Nix again, then run `nix develop --command make check`. That command checks
 that the extracted source matches the embedded block, rebuilds the Lean package,
-regenerates Rust and compares it byte for byte with the cache, audits every theorem,
-checks `lake -d audit build --wfail`, and runs CLI acceptance tests. Commit the
+regenerates Rust and compares it byte for byte with the cache, audits the axioms of
+every theorem, and runs CLI acceptance tests. Commit the
 source and both generated directories, plus the audit manifest and toolchain.
 `nix build` sets `LEANFRAN_OFFLINE=1` and builds from the committed cache inside the
 network-isolated Nix build. A missing cache is an error.

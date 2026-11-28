@@ -431,8 +431,9 @@ lean-source-profiler and leanprof also measure declaration and tactic time. Lean
 
 ## Development
 
-`make check` runs leanassay on the generated comparison functions to check that
-their theorems reject broken implementations; holes and audit warnings fail the check.
+`make audit` runs leanassay on the generated comparison functions to check that
+their theorems reject broken implementations; holes and warnings fail it. Run it after
+changing those functions or their theorems.
 
 ```sh
 nix develop --command make check
