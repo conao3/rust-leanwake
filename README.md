@@ -27,6 +27,8 @@
 
 Leanwake tells you, with 1 command, which proofs in a Lean 4.35.0 Lake project take the most time and which tactic inside each of them uses that time. It ranks declarations by elaboration time measured without tracing, then elaborates only the listed declarations again under Lean's trace profiler to break their time down by tactic. You can save the same recordings and compare them to catch heartbeat regressions in CI. The comparison rules are defined and proved in Lean and generated into Rust with [leanfran](https://github.com/conao3/lean-leanfran).
 
+The name pairs `Lean` with `wake`, the trail left behind by a ship (and 1 letter away from `Lake`): tracing where proof elaboration spent time and comparing 2 wakes before and after a change.
+
 ## Highlights
 
 - `profile list-hotspots` ranks the slowest declarations and names the tactic and source range that use their time, such as `decide 6:4-6:18 x1 98.3%`.
