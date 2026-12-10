@@ -187,6 +187,17 @@ fn prepare(
     Ok((prepared, info.environment))
 }
 
+fn failed_file(file: &Prepared) -> File {
+    File {
+        path: file.path.clone(),
+        module: file.metadata.module.clone(),
+        source_sha256: sha256(&file.source),
+        has_errors: true,
+        import_elapsed_ns: 0,
+        commands: Vec::new(),
+    }
+}
+
 fn measure(
     root: &Path,
     adapter: &Path,
@@ -196,14 +207,7 @@ fn measure(
     targets: Option<&Targets>,
 ) -> Result<File> {
     let Some(setup) = &file.setup else {
-        return Ok(File {
-            path: file.path.clone(),
-            module: file.metadata.module.clone(),
-            source_sha256: sha256(&file.source),
-            has_errors: true,
-            import_elapsed_ns: 0,
-            commands: Vec::new(),
-        });
+        return Ok(failed_file(file));
     };
     let starts = targets
         .map(|targets| {
@@ -223,11 +227,16 @@ fn measure(
         Some(&input),
     )?;
     if !output.status.success() {
-        return Err(Error::target(format!(
-            "adapter failed for {}: {}",
-            file.path,
-            String::from_utf8_lossy(&output.stderr)
-        )));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.is_empty() {
+            eprintln!(
+                "leanwake: adapter failed for {}: {}",
+                file.path, output.status
+            );
+        } else {
+            eprintln!("leanwake: adapter failed for {}: {stderr}", file.path);
+        }
+        return Ok(failed_file(file));
     }
     let measured: File = crate::json_io::read(&output.stdout)
         .map_err(|e| Error::internal(format!("invalid adapter response for {}: {e}", file.path)))?;
