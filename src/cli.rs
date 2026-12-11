@@ -1,10 +1,30 @@
 use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static STDIN_READ: AtomicBool = AtomicBool::new(false);
+
+fn read_stdin(path: &str) -> Result<String, String> {
+    if STDIN_READ.swap(true, Ordering::Relaxed) {
+        return Err(format!("{path}: standard input can only be read once"));
+    }
+    let mut text = String::new();
+    std::io::stdin()
+        .lock()
+        .read_to_string(&mut text)
+        .map_err(|error| format!("{path}: {error}"))?;
+    Ok(text)
+}
 
 pub fn value(input: &str) -> Result<String, String> {
     if let Some(path) = input.strip_prefix("file://") {
-        std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))
+        if matches!(path, "/dev/stdin" | "/dev/fd/0") {
+            read_stdin(path)
+        } else {
+            std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))
+        }
     } else {
         Ok(input.to_owned())
     }

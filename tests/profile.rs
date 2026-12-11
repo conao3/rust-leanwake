@@ -540,6 +540,48 @@ fn stdin_profiles_and_file_parameters_work() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn stdin_parameter_reads_inherited_socket_without_reopening() {
+    use std::io::Write;
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    let input = json!({"SchemaVersion":2,"Tool":{"Name":"leanwake","Version":"0.2.0"},"Toolchain":"test","Conditions":{"Async":false,"Detail":"none"},"Files":[]});
+    for uri in ["file:///dev/stdin", "file:///dev/fd/0"] {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(input.to_string().as_bytes()).unwrap();
+        writer.shutdown(Shutdown::Write).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+            .args(["profile", "list-files", "--profile", uri])
+            .stdin(Stdio::from(OwnedFd::from(reader)))
+            .output()
+            .unwrap();
+        assert_code(&out, 0);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            json!({"Files": []})
+        );
+    }
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    writer.write_all(input.to_string().as_bytes()).unwrap();
+    writer.shutdown(Shutdown::Write).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+        .args([
+            "profile",
+            "compare-profiles",
+            "--base-profile",
+            "file:///dev/stdin",
+            "--head-profile",
+            "file:///dev/stdin",
+        ])
+        .stdin(Stdio::from(OwnedFd::from(reader)))
+        .output()
+        .unwrap();
+    assert_code(&out, 252);
+}
+
 #[test]
 fn module_realization_snapshots_preserve_success_and_unchanged_comparisons() {
     let root = fixture("modules");
