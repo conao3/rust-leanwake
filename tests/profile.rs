@@ -329,6 +329,36 @@ fn errors_are_recorded_without_stopping_other_files() {
 }
 
 #[test]
+fn adapter_crash_is_recorded_without_stopping_other_files() {
+    let root = fixture("errors");
+    std::fs::write(
+        root.join("Errors/Exit.lean"),
+        "#eval (IO.Process.exit 3 : IO Unit)\n",
+    )
+    .unwrap();
+    let profile = record(&root, 254);
+    assert_eq!(profile["Files"].as_array().unwrap().len(), 6);
+    let crashed = profile["Files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["Path"] == "Errors/Exit.lean")
+        .unwrap();
+    assert_eq!(crashed["HasErrors"], true);
+    assert_eq!(crashed["Commands"], json!([]));
+    assert!(
+        commands(&profile)
+            .iter()
+            .any(|row| row["Key"] == "valid" && row["HasErrors"] == false)
+    );
+    assert!(
+        commands(&profile)
+            .iter()
+            .any(|row| row["Key"] == "afterError" && row["HasErrors"] == false)
+    );
+}
+
+#[test]
 fn heartbeat_limits_match_lake_build() {
     let root = fixture("budget");
     assert!(!lake_build(&root).status.success());
