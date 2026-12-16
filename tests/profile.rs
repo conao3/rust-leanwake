@@ -735,6 +735,124 @@ fn synthetic_profile(entries: &[(&str, &str, u64)]) -> Value {
 }
 
 #[test]
+fn command_and_file_filters_apply_before_limit_and_use_inclusive_costs() {
+    let mut profile = synthetic_profile(&[
+        ("Fast.lean", "matchKey", 20),
+        ("Excluded.lean", "fastest", 80),
+        ("Quiet.lean", "quiet", 1),
+        ("Small.lean", "small", 100),
+        ("Boundary.lean", "boundary", 20),
+    ]);
+    let files = profile["Files"].as_array_mut().unwrap();
+    files[0]["Commands"][0]["ElapsedNs"] = json!(2_000_000);
+    files[1]["Commands"][0]["ElapsedNs"] = json!(8_000_000);
+    files[1]["Module"] = json!("Fixture.Nested");
+    files[2]["Commands"][0]["ElapsedNs"] = json!(3_000_000);
+    files[3]["Commands"][0]["ElapsedNs"] = json!(1_999_999);
+    files[3]["ImportElapsedNs"] = json!(10_000_000);
+    files[4]["Commands"][0]["ElapsedNs"] = json!(2_000_000);
+    let mut extra = files[4]["Commands"][0].clone();
+    extra["Key"] = json!("extra");
+    extra["Heartbeats"] = json!(1);
+    extra["ElapsedNs"] = json!(100_000);
+    files[4]["Commands"].as_array_mut().unwrap().push(extra);
+
+    let profile = profile.to_string();
+    let list = |command, options: &[&str]| {
+        let mut args = vec!["profile", command, "--profile", &profile];
+        args.extend(options);
+        cli(&args)
+    };
+    let filters = [
+        "--module",
+        "Fixture",
+        "--min-ms",
+        "2",
+        "--min-heartbeats",
+        "20",
+    ];
+    let mut limited = filters.to_vec();
+    limited.extend(["--limit", "1"]);
+    let output = list("list-commands", &limited);
+    assert_code(&output, 0);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = result["Commands"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["Key"], "boundary");
+    assert_eq!(rows[0]["ElapsedNs"], 2_000_000);
+    assert_eq!(rows[0]["Heartbeats"], 20);
+    assert_eq!(rows[0]["Module"], "Fixture");
+
+    let output = list("list-files", &filters);
+    assert_code(&output, 0);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = result["Files"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["Path"], "Fast.lean");
+    assert_eq!(rows[1]["Path"], "Boundary.lean");
+    assert_eq!(rows[1]["Commands"], 2);
+    assert_eq!(rows[1]["ElapsedNs"], 2_100_000);
+    assert_eq!(rows[1]["Heartbeats"], 21);
+
+    for format in ["text", "table"] {
+        let mut options = limited.clone();
+        options.extend(["--output", format]);
+        let output = list("list-commands", &options);
+        assert_code(&output, 0);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.ends_with("2000000\t20\tBoundary.lean\tboundary\tfalse\n"));
+        assert_eq!(text.lines().count(), if format == "table" { 2 } else { 1 });
+    }
+    let output = list("list-files", &["--min-ms", "18446744073709551615"]);
+    assert_code(&output, 0);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["Files"], json!([]));
+    assert_code(&list("list-commands", &["--min-heartbeats", "-1"]), 252);
+}
+
+#[test]
+fn step_duration_filter_preserves_depth_and_order() {
+    let mut profile = synthetic_profile(&[("Trace.lean", "trace", 0)]);
+    profile["Conditions"]["Detail"] = json!("steps");
+    profile["Files"][0]["Commands"][0]["Steps"] = json!([
+        {"Class":"root","ElapsedNs":5_000_000,"Range":null,"Children":[
+            {"Class":"a","ElapsedNs":2_000_000,"Range":null,"Children":[]},
+            {"Class":"b","ElapsedNs":2_000_000,"Range":null,"Children":[]},
+            {"Class":"short","ElapsedNs":999_999,"Range":null,"Children":[]}
+        ]}
+    ]);
+    let output = cli(&[
+        "profile",
+        "list-steps",
+        "--profile",
+        &profile.to_string(),
+        "--path",
+        "Trace.lean",
+        "--key",
+        "trace",
+        "--min-ms",
+        "2",
+        "--limit",
+        "3",
+    ]);
+    assert_code(&output, 0);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = result["Steps"].as_array().unwrap();
+    let actual: Vec<_> = rows
+        .iter()
+        .map(|row| (&row["Class"], &row["Depth"]))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (&json!("root"), &json!(0)),
+            (&json!("a"), &json!(1)),
+            (&json!("b"), &json!(1))
+        ]
+    );
+}
+
+#[test]
 fn large_comparisons_match_by_file_and_key_without_losing_entries() {
     let mut base = synthetic_profile(&[]);
     base["Files"] = Value::Array(
@@ -2113,6 +2231,83 @@ def tracedTimeout : (fun (_ : True) => True) demand := True.intro
         .unwrap();
     assert_ne!(failed["Key"], "tracedTimeout");
     assert!(failed["Names"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn hotspots_keep_the_untraced_ranking_if_a_traced_adapter_exits() {
+    let root = fixture("hotspots");
+    std::fs::write(
+        root.join("Hot/Quick.lean"),
+        r#"import Lean
+open Lean Elab Command
+elab "stopWhenTraced" : command => do
+  if (← getOptions).getBool `trace.profiler then
+    liftIO <| IO.Process.exit 3
+stopWhenTraced
+theorem afterStop : True := True.intro
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Hot/Slow.lean"),
+        "theorem unaffected : True := True.intro\n",
+    )
+    .unwrap();
+    let args = [
+        "profile",
+        "record-profile",
+        "--project-dir",
+        root.to_str().unwrap(),
+        "--paths",
+        "Hot/Quick.lean",
+        "Hot/Slow.lean",
+    ];
+    let recorded = cli(&args);
+    assert_code(&recorded, 0);
+    let profile = String::from_utf8(recorded.stdout).unwrap();
+    let ranking = hotspots(&["--profile", &profile, "--limit", "20"], 0);
+    let args = [
+        "profile",
+        "list-hotspots",
+        "--profile",
+        &profile,
+        "--project-dir",
+        root.to_str().unwrap(),
+        "--limit",
+        "20",
+    ];
+    let output = cli(&args);
+    assert_code(&output, 254);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("its breakdown is unavailable"));
+    let mut result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["FilesWithErrors"], 0);
+    assert_shares(&result);
+    let rows = result["Hotspots"].as_array_mut().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row["Key"] == "unaffected" && row["Traced"].is_object())
+    );
+    assert!(
+        rows.iter()
+            .filter(|row| row["Path"] == "Hot/Quick.lean")
+            .all(|row| row.get("Traced").is_none())
+    );
+    for row in rows {
+        row.as_object_mut().unwrap().remove("Traced");
+    }
+    result["Detail"] = json!("none");
+    assert_eq!(result, ranking);
+
+    let mut table = args.to_vec();
+    table.extend(["--output", "table"]);
+    let output = cli(&table);
+    assert_code(&output, 254);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Inside"));
+    assert!(
+        text.lines()
+            .any(|line| line.contains("afterStop") && line.ends_with("  -"))
+    );
 }
 
 #[test]

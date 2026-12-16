@@ -105,7 +105,30 @@ pub fn read(input: &str, parameter: &str) -> Result<Profile> {
         .map_err(|e| Error::parameter(format!("{parameter}: {e}")))
 }
 
+pub fn at_least_ms(elapsed_ns: u64, min_ms: u64) -> bool {
+    elapsed_ns / 1_000_000 >= min_ms
+}
+
 impl Profile {
+    pub fn ranked_commands(
+        &self,
+        include: impl Fn(&File, &Command) -> bool,
+    ) -> Vec<(&File, &Command)> {
+        let mut commands: Vec<_> = self
+            .files
+            .iter()
+            .flat_map(|file| file.commands.iter().map(move |command| (file, command)))
+            .filter(|(file, command)| include(file, command))
+            .collect();
+        commands.sort_by(|(af, a), (bf, b)| {
+            b.elapsed_ns
+                .cmp(&a.elapsed_ns)
+                .then_with(|| af.path.cmp(&bf.path))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        commands
+    }
+
     pub fn validate(&self, side: &str) -> Result<()> {
         if self.conditions.r#async || !matches!(self.conditions.detail.as_str(), "none" | "steps") {
             return Err(Error::target(format!(

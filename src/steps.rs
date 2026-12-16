@@ -1,6 +1,6 @@
 use crate::cli::Output;
 use crate::error::{Error, Result};
-use crate::model::Profile;
+use crate::model::{Profile, at_least_ms};
 use serde_json::json;
 use std::io::Write;
 
@@ -9,6 +9,7 @@ pub fn run(
     path: &str,
     key: &str,
     limit: Option<usize>,
+    min_ms: u64,
     output: Output,
 ) -> Result<u8> {
     if profile.conditions.detail != "steps" {
@@ -34,7 +35,9 @@ pub fn run(
     let mut pending: Vec<_> = steps.iter().rev().map(|step| (step, 0usize)).collect();
     let mut rows = Vec::new();
     while let Some((step, depth)) = pending.pop() {
-        rows.push((step, depth));
+        if at_least_ms(step.elapsed_ns, min_ms) {
+            rows.push((step, depth));
+        }
         pending.extend(step.children.iter().rev().map(|child| (child, depth + 1)));
     }
     rows.sort_by_key(|(step, _)| std::cmp::Reverse(step.elapsed_ns));

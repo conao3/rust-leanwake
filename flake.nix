@@ -59,7 +59,9 @@
             nativeCheckInputs = [ lean ];
             LEANFRAN_OFFLINE = "1";
             LEANWAKE_ADAPTER = "${adapter}/bin/leanwake-adapter";
-            checkPhase = "cargo test -j 4 -- --test-threads=1";
+            checkPhase = ''
+              cargo test -j "$NIX_BUILD_CORES" -- --test-threads=1
+            '';
             LEAN_SYSROOT = "${lean}";
             postInstall = ''
               wrapProgram $out/bin/leanwake --set LEANWAKE_ADAPTER ${adapter}/bin/leanwake-adapter --set LEAN_SYSROOT ${lean} --prefix PATH : ${pkgs.lib.makeBinPath [ lean ]} --suffix PATH : ${

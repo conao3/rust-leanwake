@@ -212,21 +212,6 @@ fn inside(steps: &[Step], total: u64) -> Vec<Inside> {
     entries
 }
 
-fn ranked(profile: &Profile) -> Vec<(&File, &Command)> {
-    let mut commands: Vec<_> = profile
-        .files
-        .iter()
-        .flat_map(|file| file.commands.iter().map(move |command| (file, command)))
-        .collect();
-    commands.sort_by(|(af, a), (bf, b)| {
-        b.elapsed_ns
-            .cmp(&a.elapsed_ns)
-            .then_with(|| af.path.cmp(&bf.path))
-            .then_with(|| a.key.cmp(&b.key))
-    });
-    commands
-}
-
 fn sum(mut values: impl Iterator<Item = u64>) -> Result<u64> {
     values
         .try_fold(0u64, |total, value| total.checked_add(value))
@@ -306,8 +291,14 @@ fn emit(listing: &Listing, output: Output) -> Result<()> {
             hotspot.name.clone(),
             hotspot.heartbeats.to_string(),
         ];
-        if let Some(traced) = &hotspot.traced {
-            fields.push(traced.inside.first().map_or_else(|| "-".into(), describe));
+        if steps {
+            fields.push(
+                hotspot
+                    .traced
+                    .as_ref()
+                    .and_then(|traced| traced.inside.first())
+                    .map_or_else(|| "-".into(), describe),
+            );
         }
         rows.push(fields);
     }
@@ -347,12 +338,17 @@ fn emit(listing: &Listing, output: Output) -> Result<()> {
     Ok(())
 }
 
+struct TracedFile {
+    has_errors: bool,
+    commands: BTreeMap<(u64, u64), Command>,
+}
+
 fn trace(
     options: &Hotspots,
     project_dir: &Path,
     listed: &[(&File, &Command)],
     expected: &Profile,
-) -> Result<BTreeMap<(String, u64, u64), Command>> {
+) -> Result<BTreeMap<String, TracedFile>> {
     let mut targets = Targets::new();
     for (file, command) in listed {
         targets
@@ -388,18 +384,72 @@ fn trace(
                 file.path
             )));
         }
+        let mut commands = BTreeMap::new();
         for command in file.commands {
-            traced.insert(
-                (
-                    file.path.clone(),
-                    command.range.start.line,
-                    command.range.start.column,
-                ),
-                command,
-            );
+            let start = (command.range.start.line, command.range.start.column);
+            if commands.insert(start, command).is_some() {
+                return Err(Error::target(format!(
+                    "duplicate traced command at {}:{}:{}",
+                    file.path, start.0, start.1
+                )));
+            }
         }
+        traced.insert(
+            file.path,
+            TracedFile {
+                has_errors: file.has_errors,
+                commands,
+            },
+        );
     }
     Ok(traced)
+}
+
+fn breakdown(
+    traced_files: &mut BTreeMap<String, TracedFile>,
+    file: &File,
+    command: &Command,
+    failed: &mut bool,
+) -> Result<Option<Traced>> {
+    let path = &file.path;
+    let start = (command.range.start.line, command.range.start.column);
+    let traced = traced_files
+        .get_mut(path)
+        .ok_or_else(|| Error::target(format!("traced measurement found no file {path}")))?;
+    *failed |= traced.has_errors;
+    let Some(measured) = traced.commands.remove(&start) else {
+        let message = format!(
+            "traced measurement found no command at {path}:{}:{}",
+            start.0, start.1
+        );
+        if traced.has_errors {
+            eprintln!("leanwake: {message}; its breakdown is unavailable");
+            return Ok(None);
+        }
+        return Err(Error::target(message));
+    };
+    if measured.key != command.key && !measured.has_errors {
+        return Err(Error::target(format!(
+            "source changed during measurement: {path} has Key {:?} instead of {:?}",
+            measured.key, command.key
+        )));
+    }
+    if measured.has_errors {
+        eprintln!(
+            "leanwake: traced measurement of {path}:{} {} reported errors; its breakdown is incomplete",
+            start.0, command.key
+        );
+        *failed = true;
+    }
+    let steps = measured
+        .steps
+        .as_deref()
+        .ok_or_else(|| Error::internal("traced command has no Steps"))?;
+    Ok(Some(Traced {
+        elapsed_ns: measured.elapsed_ns,
+        has_errors: measured.has_errors,
+        inside: inside(steps, measured.elapsed_ns),
+    }))
 }
 
 pub fn run(options: Hotspots, output: Output) -> Result<u8> {
@@ -456,7 +506,7 @@ pub fn run(options: Hotspots, output: Output) -> Result<u8> {
             ));
         }
     };
-    let ranked = ranked(&profile);
+    let ranked = profile.ranked_commands(|_, _| true);
     let total = sum(ranked.iter().map(|(_, command)| command.elapsed_ns))?;
     let listed: Vec<_> = ranked.into_iter().take(options.limit).collect();
     let listed_total = sum(listed.iter().map(|(_, command)| command.elapsed_ns))?;
@@ -471,41 +521,7 @@ pub fn run(options: Hotspots, output: Output) -> Result<u8> {
     let mut hotspots = Vec::new();
     for (file, command) in &listed {
         let traced = match &mut traced {
-            Some(traced) => {
-                let start = (
-                    file.path.clone(),
-                    command.range.start.line,
-                    command.range.start.column,
-                );
-                let measured = traced.remove(&start).ok_or_else(|| {
-                    Error::target(format!(
-                        "traced measurement found no command at {}:{}:{}",
-                        file.path, command.range.start.line, command.range.start.column
-                    ))
-                })?;
-                if measured.key != command.key && !measured.has_errors {
-                    return Err(Error::target(format!(
-                        "source changed during measurement: {} has Key {:?} instead of {:?}",
-                        file.path, measured.key, command.key
-                    )));
-                }
-                if measured.has_errors {
-                    eprintln!(
-                        "leanwake: traced measurement of {}:{} {} reported errors; its breakdown is incomplete",
-                        file.path, command.range.start.line, command.key
-                    );
-                    failed = true;
-                }
-                let steps = measured
-                    .steps
-                    .as_deref()
-                    .ok_or_else(|| Error::internal("traced command has no Steps"))?;
-                Some(Traced {
-                    elapsed_ns: measured.elapsed_ns,
-                    has_errors: measured.has_errors,
-                    inside: inside(steps, measured.elapsed_ns),
-                })
-            }
+            Some(traced) => breakdown(traced, file, command, &mut failed)?,
             None => None,
         };
         hotspots.push(Hotspot {

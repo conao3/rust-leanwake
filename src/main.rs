@@ -10,7 +10,7 @@ mod rules;
 mod steps;
 
 use clap::Parser;
-use cli::{Cli, Command, Output, ProfileCommand};
+use cli::{Cli, Command, Output, ProfileCommand, QueryFilters};
 use error::{Error, Result};
 use model::Profile;
 use serde_json::{Value, json};
@@ -22,24 +22,44 @@ fn load_profile(input: &str) -> Result<Profile> {
     Ok(profile)
 }
 
-fn file_rows(profile: &Profile) -> Result<Vec<Value>> {
-    profile
-        .files
-        .iter()
-        .map(|file| {
-            let sum = |f: fn(&model::Command) -> u64| {
-                file.commands
-                    .iter()
-                    .try_fold(0u64, |total, command| total.checked_add(f(command)))
-                    .ok_or_else(|| Error::target("profile totals exceed 64-bit integers"))
-            };
-            Ok(
-                json!({"Path": file.path, "Module": file.module, "Commands": file.commands.len(),
-            "Heartbeats": sum(|c| c.heartbeats)?, "ElapsedNs": sum(|c| c.elapsed_ns)?,
-            "ImportElapsedNs": file.import_elapsed_ns, "HasErrors": file.has_errors}),
-            )
-        })
-        .collect()
+impl QueryFilters {
+    fn includes_module(&self, module: &str) -> bool {
+        self.module.as_deref().is_none_or(|name| name == module)
+    }
+
+    fn includes_cost(&self, elapsed_ns: u64, heartbeats: u64) -> bool {
+        model::at_least_ms(elapsed_ns, self.min_ms) && heartbeats >= self.min_heartbeats
+    }
+}
+
+fn file_rows(profile: &Profile, filters: &QueryFilters) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    for file in &profile.files {
+        if !filters.includes_module(&file.module) {
+            continue;
+        }
+        let sum = |f: fn(&model::Command) -> u64, field: &str| {
+            file.commands
+                .iter()
+                .try_fold(0u64, |total, command| total.checked_add(f(command)))
+                .ok_or_else(|| {
+                    Error::target(format!(
+                        "{field} total exceeds 64-bit integers for {:?}",
+                        file.path
+                    ))
+                })
+        };
+        let elapsed_ns = sum(|c| c.elapsed_ns, "ElapsedNs")?;
+        let heartbeats = sum(|c| c.heartbeats, "Heartbeats")?;
+        if filters.includes_cost(elapsed_ns, heartbeats) {
+            rows.push(json!({
+                "Path": file.path, "Module": file.module, "Commands": file.commands.len(),
+                "Heartbeats": heartbeats, "ElapsedNs": elapsed_ns,
+                "ImportElapsedNs": file.import_elapsed_ns, "HasErrors": file.has_errors,
+            }));
+        }
+    }
+    Ok(rows)
 }
 
 fn emit(value: &Value, rows: &[Value], output: Output) -> Result<()> {
@@ -88,7 +108,15 @@ fn run(cli: Cli) -> Result<u8> {
             path,
             key,
             limit,
-        } => steps::run(&load_profile(&profile)?, &path, &key, limit, cli.output),
+            min_ms,
+        } => steps::run(
+            &load_profile(&profile)?,
+            &path,
+            &key,
+            limit,
+            min_ms,
+            cli.output,
+        ),
         ProfileCommand::CompareProfiles(options) => compare::run(options, cli.output),
         ProfileCommand::RecordProfile(options) => {
             let profile = project::record(&options, None)?;
@@ -101,27 +129,28 @@ fn run(cli: Cli) -> Result<u8> {
             } else if matches!(cli.output, Output::Json) {
                 json_io::write(&profile, std::io::stdout().lock())?;
             } else {
-                emit(&json!({}), &file_rows(&profile)?, cli.output)?;
+                emit(
+                    &json!({}),
+                    &file_rows(&profile, &QueryFilters::default())?,
+                    cli.output,
+                )?;
             }
             Ok(if failed { 254 } else { 0 })
         }
-        ProfileCommand::ListFiles { profile } => {
-            let rows = file_rows(&load_profile(&profile)?)?;
+        ProfileCommand::ListFiles { profile, filters } => {
+            let rows = file_rows(&load_profile(&profile)?, &filters)?;
             emit(&json!({"Files": rows}), &rows, cli.output)?;
             Ok(0)
         }
-        ProfileCommand::ListCommands { profile, limit } => {
+        ProfileCommand::ListCommands {
+            profile,
+            limit,
+            filters,
+        } => {
             let profile = load_profile(&profile)?;
-            let mut commands: Vec<_> = profile
-                .files
-                .iter()
-                .flat_map(|file| file.commands.iter().map(move |command| (file, command)))
-                .collect();
-            commands.sort_by(|(af, a), (bf, b)| {
-                b.elapsed_ns
-                    .cmp(&a.elapsed_ns)
-                    .then_with(|| af.path.cmp(&bf.path))
-                    .then_with(|| a.key.cmp(&b.key))
+            let mut commands = profile.ranked_commands(|file, command| {
+                filters.includes_module(&file.module)
+                    && filters.includes_cost(command.elapsed_ns, command.heartbeats)
             });
             if let Some(limit) = limit {
                 commands.truncate(limit);

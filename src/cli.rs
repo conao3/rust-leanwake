@@ -121,6 +121,8 @@ pub enum ProfileCommand {
         profile: String,
         #[arg(long, value_parser = positive)]
         limit: Option<usize>,
+        #[command(flatten)]
+        filters: QueryFilters,
     },
     #[command(about = "List a command's trace nodes in descending elapsed time order")]
     ListSteps {
@@ -132,6 +134,8 @@ pub enum ProfileCommand {
         key: String,
         #[arg(long, value_parser = positive)]
         limit: Option<usize>,
+        #[arg(long, default_value = "0", value_parser = natural, help = "Minimum step elapsed time in whole milliseconds")]
+        min_ms: u64,
     },
     #[command(about = "Compare profiles using verified heartbeat rules")]
     CompareProfiles(Compare),
@@ -139,7 +143,19 @@ pub enum ProfileCommand {
     ListFiles {
         #[arg(long, value_parser = value)]
         profile: String,
+        #[command(flatten)]
+        filters: QueryFilters,
     },
+}
+
+#[derive(Args, Default)]
+pub struct QueryFilters {
+    #[arg(long, value_parser = value, help = "Exact Lean module name")]
+    pub module: Option<String>,
+    #[arg(long, default_value = "0", value_parser = natural, help = "Minimum elapsed time in whole milliseconds")]
+    pub min_ms: u64,
+    #[arg(long, default_value = "0", value_parser = natural, help = "Minimum raw heartbeat count")]
+    pub min_heartbeats: u64,
 }
 
 #[derive(Args)]
