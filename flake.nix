@@ -4,6 +4,11 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     leanfran.url = "github:conao3/lean-leanfran/420a7dce66dda3cbfd03b884d453cb8de63a0fc6";
     leanfran.inputs.nixpkgs.follows = "nixpkgs";
+    leankeel = {
+      url = "github:conao3/rust-leankeel/a5815bf6a1432902444e14514e26b9421ea0a1f0";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.leanfran.follows = "leanfran";
+    };
     flake-parts.url = "github:hercules-ci/flake-parts";
     treefmt-nix = {
       url = "github:numtide/treefmt-nix";
@@ -88,6 +93,7 @@
           devShells.default = pkgs.mkShell {
             packages = [
               inputs.leanfran.packages.${system}.leanfran
+              inputs.leankeel.packages.${system}.default
               pkgs.cargo
               pkgs.rustc
               pkgs.rustfmt

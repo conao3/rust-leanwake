@@ -21,7 +21,21 @@ def main():
     assert len(modules) == len(caches) == 1, "expected one comparison module and cache"
     expected = f"import Std\nnamespace core\n\n{body}\n\nend core\n"
     assert modules[0].read_text() == expected, "embedded Lean and extracted Lean differ"
-    run(["lake", "-d", "lean", "build"])
+    subprocess.run(["lake", "-d", "lean", "build", "--wfail"], check=True)
+    subprocess.run(
+        [
+            "leankeel",
+            "--output",
+            "text",
+            "source",
+            "check-source",
+            "--config",
+            "leankeel.toml",
+            "--paths",
+            "lean/LeanRustGen",
+        ],
+        check=True,
+    )
     module = ".".join(modules[0].relative_to("lean").with_suffix("").parts)
     scratch = Path(".claude-dev/scratch")
     scratch.mkdir(parents=True, exist_ok=True)

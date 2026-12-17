@@ -34,7 +34,7 @@ for Cargo and GitHub Actions.
 - `src/compare.rs`: profile validation, grouping by path, metadata lookup, sorting and output.
 - `src/rules.rs`: embedded Lean comparison definitions and proofs.
 - `lean/` and `.leanfran/cache/`: extracted Lean and generated Rust, committed together.
-- `tools/check-rules.py`: source agreement, regeneration, axiom audit and proof mutation.
+- `tools/check-rules.py`: source agreement, strict Lean build, leankeel proof hygiene, regeneration, axiom audit and proof mutation.
 - `audit/`: leanassay mutation checks for the generated functions called by Rust.
 - `tools/check-format.py`: tracked-file formatting with isolated Git configuration.
 - `tools/check-package.py`: installed wrapper, plugin compiler, local Git dependency and PATH priority.
@@ -275,7 +275,7 @@ The proofs checked in `make check` include:
   respective present entries, including added and removed rows.
 
 `audit/` is a separate Lake package requiring `lean/` and leanassay at
-`ef054d7c45ab4f9e14a201ae7e3bfbe9dd080abb`. `Audit/Core.lean` audits every generated
+`bec28b8c18267608db23af7d22b989170011a2d2`. `Audit/Core.lean` audits every generated
 function called by Rust: `matchFiles`, `summarize` and `failed`. Its local
 `Inhabited Summary` instance supplies the all-zero result
 for the default-result mutation of `summarize`.
@@ -292,7 +292,8 @@ holes, and possibly vacuous hypotheses. Each generated function added to the Rus
 call path gets a useful theorem and an `#assay` line in the same change. The audit
 mutates the named function's body; the helper definitions keep their original
 bodies. Equivalent means equal outputs on the sampled inputs, with the default
-sample size bounded by 30. The audit complements the kernel-checked proofs and
+sample size bounded by 30. The `matchFiles` audit allows 120 seconds per baseline
+clause or mutant for nested list inputs. The audit complements the kernel-checked proofs and
 the classification and file-conservation mutations below.
 
 The helper lemmas are checked with these theorems. The axiom audit permits only
@@ -308,7 +309,8 @@ Run `nix develop --command cargo build -j 4` after changing embedded Lean to ext
 and generate through `build.rs`. The dev shell sets `LEANFRAN_CLI` to the compiler
 from the pinned leanfran input. Add new `lean/` and `.leanfran/cache/` files before
 invoking Nix again, then run `nix develop --command make check`. That command checks
-that the extracted source matches the embedded block, rebuilds the Lean package,
+that the extracted source matches the embedded block and runs `lake -d lean build --wfail`.
+It runs `leankeel` on `lean/LeanRustGen` with the six deny rules in `leankeel.toml`,
 regenerates Rust and compares it byte for byte with the cache, audits the axioms of
 every theorem, and runs CLI acceptance tests. Commit the
 source and both generated directories, plus the audit manifest and toolchain.

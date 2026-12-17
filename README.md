@@ -348,7 +348,7 @@ The source is [`src/rules.rs`](src/rules.rs). `leanfran` extracts it into `lean/
 | `summary_acc_heartbeats`, `summary_heartbeats` | Base and head totals equal their initial totals plus the heartbeat sums of the respective present entries. |
 | `failure_iff_regression` | Failure holds exactly when a regression exists. |
 
-`make check` checks 22 theorems and audits their axioms, accepting only Lean's standard `propext`, `Classical.choice` and `Quot.sound`; regenerates Rust and checks byte-for-byte agreement; and verifies that deliberately wrong classification and dropped-file implementations fail proof checking. Proofs cover the comparison definitions, while integration tests exercise file selection, native measurement and the host boundary.
+`make check` builds the extracted Lean with `lake -d lean build --wfail`. Leankeel checks `lean/LeanRustGen` using `leankeel.toml`, which denies `sorry`, custom axioms, dependencies on non-standard axioms, `unsafe` declarations, `@[extern]`, and `@[implemented_by]`. The check also audits the axioms of all 22 theorems, verifies byte-for-byte agreement with the generated Rust, and confirms that deliberately wrong classification and dropped-file implementations fail proof checking. Proofs cover the comparison definitions, while integration tests exercise file selection, native measurement and the host boundary.
 
 ## Profile format
 
@@ -435,8 +435,10 @@ lean-source-profiler and leanprof also measure declaration and tactic time. Lean
 
 ## Development
 
-`make audit` runs leanassay on the generated comparison functions to check that
-their theorems reject broken implementations; holes and warnings fail it. Run it after
+`nix develop --command make audit` runs leanassay at
+`bec28b8c18267608db23af7d22b989170011a2d2` on the generated comparison functions.
+The audit kills all 10 mutants across three functions, with zero holes and zero
+timeouts. The strict Lake build fails on holes and warnings. Run it after
 changing those functions or their theorems.
 
 ```sh
