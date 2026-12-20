@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="Leanwake: find which Lean proofs and tactics take the most time" width="880">
+  <img src="docs/assets/banner.png" alt="leanwake: find which Lean proofs and tactics take the most time" width="880">
 </p>
 
 <p align="center"><strong>Find the slowest proofs in a Lean 4 Lake project and the tactics that take the time</strong></p>
@@ -23,9 +23,9 @@
   <a href="results/mathlib-v4.35.0/README.md">Mathlib results</a>
 </p>
 
-# Leanwake
+# leanwake
 
-Leanwake tells you, with 1 command, which proofs in a Lean 4.35.0 Lake project take the most time and which tactic inside each of them uses that time. It ranks declarations by elaboration time measured without tracing, then elaborates only the listed declarations again under Lean's trace profiler to break their time down by tactic. You can save the same recordings and compare them to catch heartbeat regressions in CI. The comparison rules are defined and proved in Lean and generated into Rust with [leanfran](https://github.com/conao3/lean-leanfran).
+leanwake tells you, with 1 command, which proofs in a Lean 4.35.0 Lake project take the most time and which tactic inside each of them uses that time. It ranks declarations by elaboration time measured without tracing, then elaborates only the listed declarations again under Lean's trace profiler to break their time down by tactic. You can save the same recordings and compare them to catch heartbeat regressions in CI. The comparison rules are defined and proved in Lean and generated into Rust with [leanfran](https://github.com/conao3/lean-leanfran).
 
 The name pairs `Lean` with `wake`, the trail left behind by a ship (and 1 letter away from `Lake`): tracing where proof elaboration spent time and comparing 2 wakes before and after a change.
 
@@ -35,7 +35,7 @@ The name pairs `Lean` with `wake`, the trail left behind by a ship (and 1 letter
 - Ranking and times come from an untraced pass, so tracing overhead doesn't reorder the list. The second pass traces only the files that contain listed declarations.
 - `profile compare-profiles` matches commands by `(Path, Key)` and exits with 254 when a command grows by more than 1,000 heartbeats and 1% (the defaults), so a CI step fails on the regression.
 - 22 theorems in Lean cover matching, classification, aggregation and failure, and the CLI calls the Rust generated from them.
-- Recordings carry their toolchain and measurement conditions, and Leanwake rejects comparisons between recordings made under different conditions.
+- Recordings carry their toolchain and measurement conditions, and leanwake rejects comparisons between recordings made under different conditions.
 
 ## Installation
 
@@ -240,7 +240,7 @@ Matching groups commands by path before calling the Lean rules. Its worst-case w
 
 ## CI for a Lean project
 
-This pull request job records the exact base and head revisions with the same Leanwake installation. Both revisions must use Lean 4.35.0. Pin the Leanwake flake to a chosen revision when maintaining long-lived baselines.
+This pull request job records the exact base and head revisions with the same leanwake installation. Both revisions must use Lean 4.35.0. Pin the leanwake flake to a chosen revision when maintaining long-lived baselines.
 
 ```yaml
 name: Elaboration costs
@@ -415,7 +415,7 @@ With `Detail=steps`, every command additionally has `Steps: [...]`, whose nodes 
 
 - The project must declare `leanprover/lean4:v4.35.0`. Recordings from different toolchains can't be compared.
 - Lake's module setup, options, plugins and `-Dname=value` arguments are supported. Other `weakLeanArgs` or `moreLeanArgs` are rejected explicitly.
-- Measurements are top-level command costs. A command introducing multiple declarations has 1 cost and a list of names. Leanwake doesn't split it into individual kernel declarations.
+- Measurements are top-level command costs. A command introducing multiple declarations has 1 cost and a list of names. leanwake doesn't split it into individual kernel declarations.
 - Elapsed time depends on machine load; the shares and the order of clearly separated declarations are more stable than the absolute times. Declarations with similar times can change places between runs.
 - The breakdown covers time inside tactic nodes, or the self time of trace classes for declarations without tactics. Work outside them, such as the kernel check of a finished tactic proof, appears only as the part of the share that the listed entries don't cover.
 - Trace locations depend on retained syntax. Generated tactic syntax can share its macro call's range, and many internal trace classes have no position.
@@ -425,13 +425,13 @@ With `Detail=steps`, every command additionally has `Steps: [...]`, whose nodes 
 
 ## Related tools
 
-- [Lean `trace.profiler`](https://github.com/leanprover/lean4/blob/v4.35.0/src/Lean/Util/Trace.lean#L175-L235): built-in nested tracing with time or heartbeat measurements. Leanwake uses it for the breakdown.
+- [Lean `trace.profiler`](https://github.com/leanprover/lean4/blob/v4.35.0/src/Lean/Util/Trace.lean#L175-L235): built-in nested tracing with time or heartbeat measurements. leanwake uses it for the breakdown.
 - [lean-source-profiler](https://github.com/Vilin97/lean-source-profiler): source-level timing of files, declarations, tactics and terms, with VS Code overlays and a repository viewer.
 - [leanprof](https://github.com/unbalancedparentheses/leanprof): runtime and elaboration profiling with file, declaration, term and tactic time and heartbeats, source attribution, and CI comparisons of declaration heartbeats.
 - [lakeprof](https://github.com/Kha/lakeprof): Lake build job timing and critical-path analysis.
 - [Radar](https://github.com/leanprover/radar): performance measurements across Lean revisions.
 
-lean-source-profiler and leanprof also measure declaration and tactic time. Leanwake takes its ranking and times from an untraced measurement and traces only the declarations it lists. Its comparison rules are proved in Lean, and its recordings carry their measurement conditions (toolchain, synchronous elaboration, detail), so comparing recordings made under different conditions fails instead of producing results.
+lean-source-profiler and leanprof also measure declaration and tactic time. leanwake takes its ranking and times from an untraced measurement and traces only the declarations it lists. Its comparison rules are proved in Lean, and its recordings carry their measurement conditions (toolchain, synchronous elaboration, detail), so comparing recordings made under different conditions fails instead of producing results.
 
 ## Development
 
