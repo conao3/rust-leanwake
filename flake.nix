@@ -38,7 +38,7 @@
             pkgs.lean4;
           adapter = pkgs.stdenv.mkDerivation {
             pname = "leanwake-adapter";
-            version = "0.2.0";
+            version = "0.2.1";
             src = ./native;
             nativeBuildInputs = [
               lean
@@ -57,7 +57,7 @@
           packages.adapter = adapter;
           packages.default = pkgs.rustPlatform.buildRustPackage {
             pname = "leanwake";
-            version = "0.2.0";
+            version = "0.2.1";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.makeWrapper ];

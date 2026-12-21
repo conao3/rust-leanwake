@@ -1,7 +1,7 @@
 [package]
 name = "leanwake"
 default-run = "leanwake"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Find the slowest proofs in Lean 4.35.0 Lake projects and compare elaboration profiles"
