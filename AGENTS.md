@@ -354,3 +354,12 @@ recording sorted by elapsed time, path and key. Tests check 252 for neither inpu
 toolchain and conditions mismatches, and error-free key mismatches. A heartbeat-bound
 fixture checks traced-only failure before declaration creation, retained identity,
 errored breakdowns and printed output. Tests assert no absolute times.
+
+## Release
+
+Maintainers can publish a patch release from `master` with the following command.
+Use `minor` or `major` for a larger version bump.
+
+```sh
+gh workflow run release.yml --repo conao3/rust-leanwake --ref master -f version_bump=patch
+```

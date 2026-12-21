@@ -39,6 +39,20 @@ The name pairs `Lean` with `wake`, the trail left behind by a ship (and 1 letter
 
 ## Installation
 
+Install the Rust CLI from crates.io with Cargo.
+
+```sh
+cargo install leanwake
+```
+
+The CLI also needs the native Lean adapter. From a matching
+checkout of this repository with Lean and Lake 4.35.0 on your PATH, run
+
+```sh
+make -C native build
+export LEANWAKE_ADAPTER="$PWD/native/.lake/build/bin/leanwake-adapter"
+```
+
 With [Nix](https://nixos.org/download/) and flakes enabled:
 
 ```sh
@@ -448,6 +462,15 @@ git config core.hooksPath .githooks
 ```
 
 `make check` builds both components, checks formatting and Clippy, checks the Lean proofs and generated Rust, runs executable integration tests, and builds and tests the installed package. `nix fmt` formats Git-tracked files; stage new source files before checking them. `nix build` builds the packaged CLI and adapters with `LEANFRAN_OFFLINE=1` and runs integration tests inside the Nix sandbox. Installation tests invoke the actual wrapper with an empty PATH to compile a plugin and fetch a local Git dependency, then check that caller-provided compiler and Git commands take precedence. The pre-commit hook and GitHub Actions use `make check`. See [`AGENTS.md`](AGENTS.md) for component responsibilities and regeneration commands.
+
+## Release
+
+Maintainers can publish a patch release from `master` with the following command.
+Use `minor` or `major` for a larger version bump.
+
+```sh
+gh workflow run release.yml --repo conao3/rust-leanwake --ref master -f version_bump=patch
+```
 
 ## License
 
