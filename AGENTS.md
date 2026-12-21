@@ -209,7 +209,7 @@ On 2026-11-17, two recordings with `--jobs 4` on four Linux CPU cores measured
 61 files and 967 commands in lean-ritsuryo, and 30 files and 253 commands in
 leanassay. Both full selections and their corresponding Lake builds succeeded
 without error files. Heartbeats differed in 22 ritsuryo commands (maximum 15)
-and 16 assay commands (maximum 137). Assay's default selection of 8 files and
+and 16 assay commands (maximum 137). Leanassay's default selection of 8 files and
 133 commands matched exactly, as did the deterministic integration fixtures.
 
 Keep raw counters; do not round these differences away. Lean 4.35.0's
@@ -275,7 +275,7 @@ The proofs checked in `make check` include:
   respective present entries, including added and removed rows.
 
 `audit/` is a separate Lake package requiring `lean/` and leanassay at
-`bec28b8c18267608db23af7d22b989170011a2d2`. `Audit/Core.lean` audits every generated
+`da091b2d76c449ecb2894de1e7f9650c5a2edb0f`. `Audit/Core.lean` audits every generated
 function called by Rust: `matchFiles`, `summarize` and `failed`. Its local
 `Inhabited Summary` instance supplies the all-zero result
 for the default-result mutation of `summarize`.

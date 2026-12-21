@@ -436,7 +436,7 @@ lean-source-profiler and leanprof also measure declaration and tactic time. lean
 ## Development
 
 `nix develop --command make audit` runs leanassay at
-`bec28b8c18267608db23af7d22b989170011a2d2` on the generated comparison functions.
+`da091b2d76c449ecb2894de1e7f9650c5a2edb0f` on the generated comparison functions.
 The audit kills all 10 mutants across three functions, with zero holes and zero
 timeouts. The strict Lake build fails on holes and warnings. Run it after
 changing those functions or their theorems.
