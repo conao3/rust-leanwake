@@ -563,3 +563,204 @@ pub fn run(options: Hotspots, output: Output) -> Result<u8> {
     emit(&listing, output)?;
     Ok(if failed { 254 } else { 0 })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Position;
+
+    fn span(l1: u64, c1: u64, l2: u64, c2: u64) -> Range {
+        Range {
+            start: Position {
+                line: l1,
+                column: c1,
+            },
+            end: Position {
+                line: l2,
+                column: c2,
+            },
+        }
+    }
+
+    fn tactic(
+        kind: Option<&str>,
+        range: Option<Range>,
+        elapsed_ns: u64,
+        children: Vec<Step>,
+    ) -> Step {
+        Step {
+            class: TACTIC.into(),
+            kind: kind.map(Into::into),
+            elapsed_ns,
+            range,
+            children,
+        }
+    }
+
+    fn trace_node(class: &str, elapsed_ns: u64, children: Vec<Step>) -> Step {
+        Step {
+            class: class.into(),
+            kind: None,
+            elapsed_ns,
+            range: None,
+            children,
+        }
+    }
+
+    #[test]
+    fn inside_handles_empty_zero_elapsed_and_null_range_tactics() {
+        assert!(inside(&[], 0).is_empty());
+        assert!(inside(&[], 1_000).is_empty());
+
+        let r = span(2, 4, 2, 10);
+        let zero = inside(
+            &[tactic(
+                Some("Lean.Parser.Tactic.simp"),
+                Some(r.clone()),
+                0,
+                vec![],
+            )],
+            0,
+        );
+        assert_eq!(zero.len(), 1);
+        assert_eq!(zero[0].elapsed_ns, 0);
+        assert_eq!(zero[0].share, 0.0);
+
+        let null_tactic = vec![tactic(
+            Some("Lean.Parser.Tactic.simp"),
+            None,
+            100,
+            vec![trace_node("Meta.whnf", 40, vec![])],
+        )];
+        let fallback = inside(&null_tactic, 100);
+        assert_eq!(fallback.len(), 2);
+        assert!(
+            fallback
+                .iter()
+                .all(|e| e.kind.is_none() && e.range.is_none())
+        );
+        assert_eq!(fallback[0].class, TACTIC);
+        assert_eq!(fallback[0].elapsed_ns, 60);
+        assert_eq!(fallback[1].class, "Meta.whnf");
+        assert_eq!(fallback[1].elapsed_ns, 40);
+    }
+
+    #[test]
+    fn inside_unwraps_same_range_sequences_and_avoids_multi_range_double_counting() {
+        let r_same = span(5, 2, 5, 16);
+        let same_range_tree = vec![tactic(
+            Some("Lean.Parser.Tactic.tacticSeq"),
+            Some(r_same.clone()),
+            500,
+            vec![tactic(
+                Some("Lean.Parser.Tactic.rwSeq"),
+                Some(r_same.clone()),
+                480,
+                vec![tactic(
+                    Some("Lean.Parser.Tactic.rewrite"),
+                    Some(r_same.clone()),
+                    450,
+                    vec![],
+                )],
+            )],
+        )];
+        let unwrapped = inside(&same_range_tree, 1_000);
+        assert_eq!(unwrapped.len(), 1);
+        assert_eq!(
+            unwrapped[0].kind.as_deref(),
+            Some("Lean.Parser.Tactic.rwSeq")
+        );
+        assert_eq!(unwrapped[0].elapsed_ns, 500);
+        assert_eq!(unwrapped[0].count, 1);
+
+        let seq_only_tree = vec![tactic(
+            Some("Lean.Parser.Tactic.tacticSeq"),
+            Some(r_same.clone()),
+            300,
+            vec![tactic(
+                Some("Lean.Parser.Tactic.tacticSeq1Indented"),
+                Some(r_same.clone()),
+                290,
+                vec![],
+            )],
+        )];
+        let seq_only = inside(&seq_only_tree, 300);
+        assert_eq!(seq_only.len(), 1);
+        assert_eq!(
+            seq_only[0].kind.as_deref(),
+            Some("Lean.Parser.Tactic.tacticSeq")
+        );
+        assert_eq!(seq_only[0].elapsed_ns, 300);
+
+        let outer = span(3, 2, 6, 10);
+        let left = span(4, 4, 4, 12);
+        let right = span(5, 4, 5, 18);
+        let multi = vec![tactic(
+            Some("Lean.Parser.Tactic.allGoals"),
+            Some(outer),
+            900,
+            vec![
+                tactic(
+                    Some("Lean.Parser.Tactic.simp"),
+                    Some(left.clone()),
+                    200,
+                    vec![],
+                ),
+                tactic(
+                    Some("Lean.Parser.Tactic.simp"),
+                    Some(left.clone()),
+                    250,
+                    vec![],
+                ),
+                tactic(
+                    Some("Lean.Parser.Tactic.omega"),
+                    Some(right.clone()),
+                    400,
+                    vec![],
+                ),
+            ],
+        )];
+        let grouped = inside(&multi, 1_000);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].kind.as_deref(), Some("Lean.Parser.Tactic.simp"));
+        assert_eq!(grouped[0].count, 2);
+        assert_eq!(grouped[0].elapsed_ns, 450);
+        assert_eq!(grouped[1].kind.as_deref(), Some("Lean.Parser.Tactic.omega"));
+        assert_eq!(grouped[1].count, 1);
+        assert_eq!(grouped[1].elapsed_ns, 400);
+    }
+
+    #[test]
+    fn inside_saturates_near_u64_max_without_overflow() {
+        let r = span(1, 0, 1, 8);
+        let tactics = vec![
+            tactic(
+                Some("Lean.Parser.Tactic.decide"),
+                Some(r.clone()),
+                u64::MAX - 5,
+                vec![],
+            ),
+            tactic(Some("Lean.Parser.Tactic.decide"), Some(r), 100, vec![]),
+        ];
+        let res = inside(&tactics, u64::MAX);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].count, 2);
+        assert_eq!(res[0].elapsed_ns, u64::MAX);
+
+        let non_tactics = vec![
+            trace_node(
+                "Kernel",
+                u64::MAX,
+                vec![
+                    trace_node("Child", u64::MAX - 10, vec![]),
+                    trace_node("Child", u64::MAX - 10, vec![]),
+                ],
+            ),
+            trace_node("Child", 500, vec![]),
+        ];
+        let class_res = inside(&non_tactics, u64::MAX);
+        let child = class_res.iter().find(|e| e.class == "Child").unwrap();
+        assert_eq!(child.count, 3);
+        assert_eq!(child.elapsed_ns, u64::MAX);
+    }
+}

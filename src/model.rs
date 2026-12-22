@@ -222,3 +222,123 @@ impl Profile {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_command(key: &str, line: u64, elapsed_ns: u64) -> Command {
+        Command {
+            key: key.into(),
+            kind: "declaration".into(),
+            names: vec![key.into()],
+            range: Range {
+                start: Position { line, column: 0 },
+                end: Position {
+                    line: line + 1,
+                    column: 0,
+                },
+            },
+            heartbeats: 10,
+            elapsed_ns,
+            has_errors: false,
+            steps: None,
+        }
+    }
+
+    #[test]
+    fn at_least_ms_checks_whole_millisecond_boundaries() {
+        assert!(at_least_ms(0, 0));
+        assert!(!at_least_ms(999_999, 1));
+        assert!(at_least_ms(1_000_000, 1));
+        assert!(!at_least_ms(1_999_999, 2));
+        assert!(at_least_ms(2_000_000, 2));
+        assert!(at_least_ms(u64::MAX, 1_000));
+    }
+
+    #[test]
+    fn ranked_commands_break_ties_by_path_and_key() {
+        let profile = Profile {
+            schema_version: SCHEMA_VERSION,
+            tool: Tool {
+                name: "leanwake".into(),
+                version: "0.2.1".into(),
+            },
+            toolchain: "Lean (version 4.35.0, Release)".into(),
+            conditions: Conditions {
+                r#async: false,
+                detail: Detail::None,
+            },
+            files: vec![
+                File {
+                    path: "B.lean".into(),
+                    module: "B".into(),
+                    source_sha256: "0".into(),
+                    has_errors: false,
+                    import_elapsed_ns: 0,
+                    commands: vec![sample_command("z", 1, 50), sample_command("a", 3, 50)],
+                },
+                File {
+                    path: "A.lean".into(),
+                    module: "A".into(),
+                    source_sha256: "0".into(),
+                    has_errors: false,
+                    import_elapsed_ns: 0,
+                    commands: vec![sample_command("m", 1, 50), sample_command("top", 3, 100)],
+                },
+            ],
+        };
+        profile.validate("--profile").unwrap();
+        let ranked: Vec<_> = profile
+            .ranked_commands(|_, cmd| cmd.key != "z")
+            .into_iter()
+            .map(|(f, c)| (f.path.as_str(), c.key.as_str()))
+            .collect();
+        assert_eq!(
+            ranked,
+            [("A.lean", "top"), ("A.lean", "m"), ("B.lean", "a")]
+        );
+    }
+
+    #[test]
+    fn read_and_validate_handle_errors_deep_trees_and_duplicates() {
+        assert_eq!(read("not-json", "--profile").unwrap_err().code, 252);
+        assert_eq!(read("{} {}", "--profile").unwrap_err().code, 252);
+        assert_eq!(
+            read(
+                &json!({"SchemaVersion": 1, "Obsolete": true}).to_string(),
+                "--profile"
+            )
+            .unwrap_err()
+            .code,
+            254
+        );
+        let unknown_detail = json!({
+            "SchemaVersion": 2,
+            "Tool": {"Name": "leanwake", "Version": "0.2.1"},
+            "Toolchain": "Lean (version 4.35.0, Release)",
+            "Conditions": {"Async": false, "Detail": "custom"},
+            "Files": []
+        });
+        assert_eq!(
+            read(&unknown_detail.to_string(), "--profile")
+                .unwrap_err()
+                .code,
+            254
+        );
+
+        let mut tree =
+            String::from("{\"Class\":\"leaf\",\"ElapsedNs\":1,\"Range\":null,\"Children\":[]}");
+        for _ in 0..600 {
+            tree = format!(
+                "{{\"Class\":\"node\",\"ElapsedNs\":1,\"Range\":null,\"Children\":[{tree}]}}"
+            );
+        }
+        let deep = format!(
+            "{{\"SchemaVersion\":2,\"Tool\":{{\"Name\":\"leanwake\",\"Version\":\"0.2.1\"}},\"Toolchain\":\"Lean\",\"Conditions\":{{\"Async\":false,\"Detail\":\"steps\"}},\"Files\":[{{\"Path\":\"A.lean\",\"Module\":\"A\",\"SourceSha256\":\"0\",\"HasErrors\":false,\"ImportElapsedNs\":0,\"Commands\":[{{\"Key\":\"k\",\"Kind\":\"d\",\"Names\":[\"k\"],\"Range\":{{\"Start\":{{\"Line\":1,\"Column\":0}},\"End\":{{\"Line\":2,\"Column\":0}}}},\"Heartbeats\":1,\"ElapsedNs\":1,\"HasErrors\":false,\"Steps\":[{tree}]}}]}}]}}"
+        );
+        let parsed = read(&deep, "--profile").unwrap();
+        parsed.validate("--profile").unwrap();
+    }
+}

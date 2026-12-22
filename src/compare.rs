@@ -268,3 +268,109 @@ fn emit(summary: &Value, thresholds: &Value, commands: &[Value], output: Output)
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Command, Conditions, Detail, File, Position, Tool};
+
+    fn make_profile(items: &[(&str, &str, u64, u64)]) -> Profile {
+        let mut by_file: BTreeMap<&str, Vec<Command>> = BTreeMap::new();
+        for &(path, key, line, heartbeats) in items {
+            by_file.entry(path).or_default().push(Command {
+                key: key.into(),
+                kind: "declaration".into(),
+                names: vec![key.into()],
+                range: Range {
+                    start: Position { line, column: 0 },
+                    end: Position {
+                        line: line + 1,
+                        column: 0,
+                    },
+                },
+                heartbeats,
+                elapsed_ns: 0,
+                has_errors: false,
+                steps: None,
+            });
+        }
+        Profile {
+            schema_version: 2,
+            tool: Tool {
+                name: "leanwake".into(),
+                version: "0.2.1".into(),
+            },
+            toolchain: "Lean (version 4.35.0, Release)".into(),
+            conditions: Conditions {
+                r#async: false,
+                detail: Detail::None,
+            },
+            files: by_file
+                .into_iter()
+                .map(|(path, commands)| File {
+                    path: path.into(),
+                    module: "M".into(),
+                    source_sha256: "0".into(),
+                    has_errors: false,
+                    import_elapsed_ns: 0,
+                    commands,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn compare_profiles_orders_statuses_deltas_and_preserves_json_shape() {
+        let base = make_profile(&[
+            ("B.lean", "reg_small", 1, 10_000),
+            ("A.lean", "reg_big", 1, 10_000),
+            ("A.lean", "imp", 3, 20_000),
+            ("A.lean", "same", 5, 5_000),
+            ("A.lean", "rem", 7, 400),
+        ]);
+        let head = make_profile(&[
+            ("B.lean", "reg_small", 10, 12_000),
+            ("A.lean", "reg_big", 20, 15_000),
+            ("A.lean", "imp", 30, 10_000),
+            ("A.lean", "same", 50, 5_000),
+            ("A.lean", "add", 70, 900),
+        ]);
+        let (summary, thresholds, commands, failed) =
+            compare_profiles(base, head, 1, 1_000).unwrap();
+        assert!(failed);
+        assert_eq!(
+            thresholds,
+            json!({"RelativeThresholdPercent": 1, "AbsoluteThresholdHeartbeats": 1000})
+        );
+        assert_eq!(
+            summary,
+            json!({
+                "Regressed": 2,
+                "Improved": 1,
+                "Unchanged": 1,
+                "Added": 1,
+                "Removed": 1,
+                "BaseHeartbeats": 45_400,
+                "HeadHeartbeats": 42_900,
+            })
+        );
+        let statuses: Vec<_> = commands
+            .iter()
+            .map(|c| (c["Status"].as_str().unwrap(), c["Key"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                ("regressed", "reg_big"),
+                ("regressed", "reg_small"),
+                ("improved", "imp"),
+                ("added", "add"),
+                ("removed", "rem"),
+            ]
+        );
+        assert_eq!(commands[0]["Range"]["Start"]["Line"], 20);
+        assert_eq!(commands[3]["BaseHeartbeats"], Value::Null);
+        assert_eq!(commands[4]["HeadHeartbeats"], Value::Null);
+        assert_eq!(commands[4]["Range"]["Start"]["Line"], 7);
+    }
+}

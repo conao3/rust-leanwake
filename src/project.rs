@@ -696,3 +696,96 @@ fn sha256(source: &[u8]) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn visit_filters_hidden_symlinks_fifos_and_enforces_boundaries() {
+        let base = std::env::temp_dir().join(format!("leanwake-visit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("project");
+        std::fs::create_dir_all(root.join("Sub")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let good = root.join("Sub/Good.lean");
+        std::fs::write(&good, "def x := 1\n").unwrap();
+        std::fs::write(root.join("Sub/.Dot.lean"), "def y := 1\n").unwrap();
+        std::fs::write(root.join(".hidden/Inside.lean"), "def z := 1\n").unwrap();
+        std::fs::write(root.join("Sub/Note.txt"), "note\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&good, root.join("Sub/Link.lean")).unwrap();
+            let fifo = root.join("Sub/Pipe.lean");
+            let c_fifo = CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+            let mut selected = BTreeSet::new();
+            visit(&root, &fifo, &mut selected, Selection::ExplicitPath).unwrap_err();
+            assert_eq!(
+                visit(&root, &fifo, &mut selected, Selection::ExplicitPath)
+                    .unwrap_err()
+                    .code,
+                252
+            );
+        }
+
+        let mut files = BTreeSet::new();
+        visit(&root, &root, &mut files, Selection::ExplicitPath).unwrap();
+        assert_eq!(files, BTreeSet::from([good.canonicalize().unwrap()]));
+
+        assert_eq!(
+            visit(
+                &root,
+                &root.join("../outside.lean"),
+                &mut files,
+                Selection::ExplicitPath
+            )
+            .unwrap_err()
+            .code,
+            252
+        );
+        assert_eq!(
+            visit(
+                &root,
+                &root.join("../outside.lean"),
+                &mut files,
+                Selection::Checkpoint
+            )
+            .unwrap_err()
+            .code,
+            254
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn run_workers_aborts_on_error_and_converts_panics_to_internal_error() {
+        let executed = AtomicUsize::new(0);
+        let err = run_workers(10, 1, |index| -> Result<usize> {
+            executed.fetch_add(1, Ordering::Relaxed);
+            if index == 0 {
+                Err(Error::target("boom"))
+            } else {
+                Ok(index)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, 254);
+        assert_eq!(executed.load(Ordering::Relaxed), 1);
+
+        let panic_err = run_workers(4, 2, |index| -> Result<usize> {
+            if index == 1 {
+                panic!("simulated worker panic");
+            }
+            Ok(index)
+        })
+        .unwrap_err();
+        assert_eq!(panic_err.code, 255);
+        assert!(panic_err.message.contains("worker panicked"));
+    }
+}

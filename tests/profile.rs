@@ -1803,6 +1803,7 @@ fn help_accepts_global_options_without_changing_parameter_values() {
     for path in [
         vec![],
         vec!["profile"],
+        vec!["profile", "list-hotspots"],
         vec!["profile", "record-profile"],
         vec!["profile", "compare-profiles"],
         vec!["profile", "list-files"],
@@ -3201,4 +3202,325 @@ fn worker_aborts_unstarted_files_when_source_changes_during_measurement() {
         1,
         "unstarted files were not aborted: {started:?}"
     );
+}
+
+#[test]
+fn native_sha256_matches_rust_sha2_across_block_and_utf8_boundaries() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let work = manifest_dir.join("target").join(format!(
+        "sha256-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&work).unwrap();
+    let atoms = ["a", "é", "∀", "mathbb"];
+    let target_lengths = [0usize, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129];
+    let mut samples = Vec::new();
+    for &len in &target_lengths {
+        samples.push("x".repeat(len));
+        let mut utf8 = String::new();
+        let mut idx = 0usize;
+        while utf8.len() < len {
+            let candidate = atoms[idx % atoms.len()];
+            idx += 1;
+            if utf8.len() + candidate.len() <= len {
+                utf8.push_str(candidate);
+            } else {
+                utf8.push('z');
+            }
+        }
+        assert_eq!(utf8.len(), len);
+        samples.push(utf8);
+    }
+    for (i, sample) in samples.iter().enumerate() {
+        std::fs::write(work.join(format!("in-{i}.bin")), sample.as_bytes()).unwrap();
+    }
+    let sha_source = std::fs::read_to_string(manifest_dir.join("native/Sha256.lean")).unwrap();
+    let driver = work.join("CheckSha256.lean");
+    std::fs::write(
+        &driver,
+        format!(
+            "{sha_source}\ndef main : IO Unit := do\n  for i in [0:{}] do\n    let s ← IO.FS.readFile (System.FilePath.mk s!\"{}/in-{{i}}.bin\")\n    IO.println (Leanwake.sha256 s)\n",
+            samples.len(),
+            work.display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new("lean")
+        .arg("--run")
+        .arg(&driver)
+        .current_dir(manifest_dir)
+        .output()
+        .unwrap();
+    assert_code(&out, 0);
+    let actual: Vec<_> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(actual.len(), samples.len());
+    for (sample, lean_hex) in samples.iter().zip(actual) {
+        let rust_hex: String = Sha256::digest(sample.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(lean_hex, rust_hex, "byte len {}", sample.len());
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn list_hotspots_handles_empty_and_zero_elapsed_boundaries() {
+    let empty = synthetic_profile(&[]);
+    let listing = hotspots(&["--profile", &empty.to_string()], 0);
+    assert_eq!(listing["ElapsedNs"], 0);
+    assert_eq!(listing["ListedElapsedNs"], 0);
+    assert_eq!(listing["ListedShare"], 0.0);
+    assert_eq!(listing["Hotspots"], json!([]));
+
+    let zero_ties = synthetic_profile(&[
+        ("B.lean", "k2", 10),
+        ("A.lean", "k2", 20),
+        ("A.lean", "k1", 30),
+    ]);
+    let listing = hotspots(&["--profile", &zero_ties.to_string(), "--limit", "2"], 0);
+    let rows = listing["Hotspots"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["Path"], "A.lean");
+    assert_eq!(rows[0]["Key"], "k1");
+    assert_eq!(rows[1]["Path"], "A.lean");
+    assert_eq!(rows[1]["Key"], "k2");
+    assert_eq!(rows[0]["Share"], 0.0);
+
+    let single = synthetic_profile(&[("Solo.lean", "only", 5)]);
+    let table = cli(&[
+        "profile",
+        "list-hotspots",
+        "--profile",
+        &single.to_string(),
+        "--output",
+        "table",
+    ]);
+    assert_code(&table, 0);
+    assert!(String::from_utf8_lossy(&table.stdout).contains("1 command and 1 file"));
+}
+
+#[cfg(unix)]
+#[test]
+fn p02_cli_path_safety_atomic_output_fifos_identifiers_and_help_text() {
+    use std::ffi::CString;
+
+    let root = fixture("good");
+    let victim = root.join("victim.json");
+    std::fs::write(&victim, "keep-me").unwrap();
+    let pointer = root.join("pointer.txt");
+    std::fs::write(&pointer, victim.to_str().unwrap()).unwrap();
+
+    for args in [
+        vec![
+            "profile",
+            "record-profile",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--output-file",
+            &format!("file://{}", pointer.display()),
+        ],
+        vec![
+            "profile",
+            "record-profile",
+            "--project-dir",
+            &format!("file://{}", pointer.display()),
+        ],
+        vec![
+            "profile",
+            "record-profile",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--paths",
+            &format!("file://{}", pointer.display()),
+        ],
+    ] {
+        let out = cli(&args);
+        assert_code(&out, 252);
+    }
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+
+    let missing_parent_out = root.join("missing-dir/out.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+        .args([
+            "profile",
+            "record-profile",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--output-file",
+            missing_parent_out.to_str().unwrap(),
+        ])
+        .env("LEANWAKE_ADAPTER", "/definitely/not/invoked")
+        .output()
+        .unwrap();
+    assert_code(&out, 255);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing-dir/out.json"));
+
+    let dir_out = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+        .args([
+            "profile",
+            "record-profile",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--output-file",
+            root.to_str().unwrap(),
+        ])
+        .env("LEANWAKE_ADAPTER", "/definitely/not/invoked")
+        .output()
+        .unwrap();
+    assert_code(&dir_out, 255);
+    assert!(String::from_utf8_lossy(&dir_out.stderr).contains("is a directory"));
+
+    let atomic_out = root.join("atomic.json");
+    std::fs::write(&atomic_out, "previous-valid-profile").unwrap();
+    let bad_record = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+        .args([
+            "profile",
+            "record-profile",
+            "--project-dir",
+            root.join("no-such-dir").to_str().unwrap(),
+            "--output-file",
+            atomic_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_code(&bad_record, 252);
+    assert_eq!(
+        std::fs::read_to_string(&atomic_out).unwrap(),
+        "previous-valid-profile"
+    );
+
+    let fifo_dir = root.join("fifos");
+    std::fs::create_dir_all(&fifo_dir).unwrap();
+    std::fs::write(fifo_dir.join("Real.lean"), "def fifoNeighbor : Nat := 7\n").unwrap();
+    let fifo_path = fifo_dir.join("Trap.lean");
+    let c_fifo = CString::new(fifo_path.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let dir_scan = cli(&[
+        "profile",
+        "record-profile",
+        "--project-dir",
+        root.to_str().unwrap(),
+        "--paths",
+        "fifos",
+    ]);
+    assert_code(&dir_scan, 0);
+    let recorded: Value = serde_json::from_slice(&dir_scan.stdout).unwrap();
+    assert_eq!(recorded["Files"].as_array().unwrap().len(), 1);
+    assert_eq!(recorded["Files"][0]["Path"], "fifos/Real.lean");
+
+    let explicit_fifo = cli(&[
+        "profile",
+        "record-profile",
+        "--project-dir",
+        root.to_str().unwrap(),
+        "--paths",
+        "fifos/Real.lean",
+        "fifos/Trap.lean",
+    ]);
+    assert_code(&explicit_fifo, 252);
+
+    let profile_fifo = cli(&[
+        "profile",
+        "list-files",
+        "--profile",
+        &format!("file://{}", fifo_path.display()),
+    ]);
+    assert_code(&profile_fifo, 252);
+    assert!(String::from_utf8_lossy(&profile_fifo.stderr).contains("not a regular file"));
+
+    let mut steps_profile = synthetic_profile(&[("Steps.lean", "repeated", 100)]);
+    steps_profile["Conditions"]["Detail"] = json!("steps");
+    steps_profile["Files"][0]["Commands"][0]["Steps"] = json!([
+        {"Class": "Elab.command", "ElapsedNs": 1000, "Range": null, "Children": []}
+    ]);
+    let saved_profile = root.join("saved.json");
+    std::fs::write(&saved_profile, steps_profile.to_string()).unwrap();
+    let key_txt = root.join("key.txt");
+    let path_txt = root.join("path.txt");
+    let mod_txt = root.join("mod.txt");
+    std::fs::write(&key_txt, "repeated\r\n").unwrap();
+    std::fs::write(&path_txt, "Steps.lean\n").unwrap();
+    std::fs::write(&mod_txt, "Fixture\n").unwrap();
+
+    let steps_out = cli(&[
+        "profile",
+        "list-steps",
+        "--profile",
+        &format!("file://{}", saved_profile.display()),
+        "--path",
+        &format!("file://{}", path_txt.display()),
+        "--key",
+        &format!("file://{}", key_txt.display()),
+    ]);
+    assert_code(&steps_out, 0);
+
+    let cmds_out = cli(&[
+        "profile",
+        "list-commands",
+        "--profile",
+        &format!("file://{}", saved_profile.display()),
+        "--module",
+        &format!("file://{}", mod_txt.display()),
+    ]);
+    assert_code(&cmds_out, 0);
+    let cmds_val: Value = serde_json::from_slice(&cmds_out.stdout).unwrap();
+    assert_eq!(cmds_val["Commands"].as_array().unwrap().len(), 1);
+
+    let forgot_prefix = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+        .current_dir(&root)
+        .args(["profile", "list-files", "--profile", "saved.json"])
+        .output()
+        .unwrap();
+    assert_code(&forgot_prefix, 252);
+    assert!(
+        String::from_utf8_lossy(&forgot_prefix.stderr).contains("use file://saved.json"),
+        "{}",
+        String::from_utf8_lossy(&forgot_prefix.stderr)
+    );
+
+    for (args, expected_tokens) in [
+        (vec!["help"], vec!["json|text|table", "--debug"]),
+        (
+            vec!["profile", "help"],
+            vec!["list-hotspots", "record-profile", "compare-profiles"],
+        ),
+        (
+            vec!["profile", "record-profile", "help"],
+            vec!["none|steps", "--output-file", "--project-dir"],
+        ),
+        (
+            vec!["profile", "list-hotspots", "help"],
+            vec!["FILE_OR_JSON", "none|steps"],
+        ),
+        (
+            vec!["profile", "list-commands", "help"],
+            vec!["FILE_OR_JSON", "--min-heartbeats"],
+        ),
+        (
+            vec!["profile", "list-steps", "help"],
+            vec!["FILE_OR_JSON", "--key", "--path"],
+        ),
+        (
+            vec!["profile", "compare-profiles", "help"],
+            vec!["FILE_OR_JSON", "PERCENT", "HEARTBEATS"],
+        ),
+        (
+            vec!["profile", "list-files", "help"],
+            vec!["FILE_OR_JSON", "--module"],
+        ),
+    ] {
+        let help_out = cli(&args);
+        assert_code(&help_out, 0);
+        let text = String::from_utf8_lossy(&help_out.stdout);
+        for token in expected_tokens {
+            assert!(text.contains(token), "{args:?} missing {token}: {text}");
+        }
+    }
 }

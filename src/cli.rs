@@ -260,3 +260,78 @@ pub fn normalize_help(args: &mut [OsString]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn normalized(items: &[&str]) -> Vec<String> {
+        let mut args: Vec<OsString> = items.iter().map(OsString::from).collect();
+        normalize_help(&mut args);
+        args.into_iter().map(|a| a.into_string().unwrap()).collect()
+    }
+
+    #[test]
+    fn normalize_help_handles_globals_values_and_unknown_subcommands() {
+        assert_eq!(normalized(&["leanwake", "help"]), ["leanwake", "--help"]);
+        assert_eq!(
+            normalized(&[
+                "leanwake", "--debug", "profile", "--output", "table", "help"
+            ]),
+            [
+                "leanwake", "--debug", "profile", "--output", "table", "--help"
+            ]
+        );
+        assert_eq!(
+            normalized(&[
+                "leanwake",
+                "profile",
+                "list-hotspots",
+                "--output=text",
+                "help"
+            ]),
+            [
+                "leanwake",
+                "profile",
+                "list-hotspots",
+                "--output=text",
+                "--help"
+            ]
+        );
+        assert_eq!(
+            normalized(&["leanwake", "profile", "list-files", "--profile", "help"]),
+            ["leanwake", "profile", "list-files", "--profile", "help"]
+        );
+        assert_eq!(
+            normalized(&["leanwake", "profile", "record-profile", "--paths", "help"]),
+            ["leanwake", "profile", "record-profile", "--paths", "help"]
+        );
+        assert_eq!(
+            normalized(&["leanwake", "--", "help"]),
+            ["leanwake", "--", "help"]
+        );
+        assert_eq!(
+            normalized(&["leanwake", "unknown", "help"]),
+            ["leanwake", "unknown", "help"]
+        );
+    }
+
+    #[test]
+    fn parsers_enforce_regular_files_uri_rejection_and_identifier_trimming() {
+        assert!(path("file:///tmp/out.json").is_err());
+        assert_eq!(path("out.json").unwrap(), PathBuf::from("out.json"));
+        assert!(positive("0").is_err());
+        assert_eq!(positive("3").unwrap(), 3);
+        let dir = std::env::temp_dir().join(format!("leanwake-cli-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(value(&format!("file://{}", dir.display())).is_err());
+        let key_file = dir.join("key.txt");
+        std::fs::write(&key_file, "  Sample.heavy\r\n").unwrap();
+        assert_eq!(
+            identifier(&format!("file://{}", key_file.display())).unwrap(),
+            "  Sample.heavy"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
