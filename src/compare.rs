@@ -44,7 +44,12 @@ fn validate(profile: Profile, side: &str) -> Result<(Vec<Entry>, Ranges)> {
     Ok((entries, ranges))
 }
 
-fn number(n: &Nat) -> Result<u64> {
+fn summary_count(n: &Nat) -> Result<u64> {
+    u64::try_from(n)
+        .map_err(|_| Error::internal("comparison summary count exceeds 64-bit integers"))
+}
+
+fn command_heartbeats(n: &Nat) -> Result<u64> {
     u64::try_from(n).map_err(|_| Error::internal("comparison changed a command's heartbeat count"))
 }
 
@@ -80,9 +85,12 @@ struct DisplayRow {
     value: Value,
 }
 
-pub fn run(options: Compare, output: Output) -> Result<u8> {
-    let base = crate::model::read(&options.base_profile, "--base-profile")?;
-    let head = crate::model::read(&options.head_profile, "--head-profile")?;
+fn compare_profiles(
+    base: Profile,
+    head: Profile,
+    relative_threshold_percent: u64,
+    absolute_threshold_heartbeats: u64,
+) -> Result<(Value, Value, Vec<Value>, bool)> {
     let metadata = |profile: &Profile| {
         json!({
             "SchemaVersion": profile.schema_version, "Toolchain": profile.toolchain,
@@ -126,22 +134,11 @@ pub fn run(options: Compare, output: Output) -> Result<u8> {
     }
     let rows = core::match_files(
         groups.into_values().collect(),
-        options.absolute_threshold_heartbeats.into(),
-        options.relative_threshold_percent.into(),
+        absolute_threshold_heartbeats.into(),
+        relative_threshold_percent.into(),
     );
-    let summary = core::summarize(rows.clone());
-    let failed = core::failed(summary.clone());
-    let summary = json!({
-        "Regressed": number(&summary.regressed)?,
-        "Improved": number(&summary.improved)?,
-        "Unchanged": number(&summary.unchanged)?,
-        "Added": number(&summary.added)?,
-        "Removed": number(&summary.removed)?,
-        "BaseHeartbeats": natural_json(&summary.base_heartbeats)?,
-        "HeadHeartbeats": natural_json(&summary.head_heartbeats)?,
-    });
     let mut displayed = Vec::new();
-    for row in rows {
+    for row in &rows {
         if row.status == Status::Unchanged {
             continue;
         }
@@ -153,12 +150,12 @@ pub fn run(options: Compare, output: Output) -> Result<u8> {
         let base = row
             .base
             .as_ref()
-            .map(|e| number(&e.heartbeats))
+            .map(|e| command_heartbeats(&e.heartbeats))
             .transpose()?;
         let head = row
             .head
             .as_ref()
-            .map(|e| number(&e.heartbeats))
+            .map(|e| command_heartbeats(&e.heartbeats))
             .transpose()?;
         let delta = i128::from(head.unwrap_or(0)) - i128::from(base.unwrap_or(0));
         let range = ranges
@@ -187,11 +184,34 @@ pub fn run(options: Compare, output: Output) -> Result<u8> {
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.key.cmp(&b.key))
     });
+    let raw_summary = core::summarize(rows);
+    let summary = json!({
+        "Regressed": summary_count(&raw_summary.regressed)?,
+        "Improved": summary_count(&raw_summary.improved)?,
+        "Unchanged": summary_count(&raw_summary.unchanged)?,
+        "Added": summary_count(&raw_summary.added)?,
+        "Removed": summary_count(&raw_summary.removed)?,
+        "BaseHeartbeats": natural_json(&raw_summary.base_heartbeats)?,
+        "HeadHeartbeats": natural_json(&raw_summary.head_heartbeats)?,
+    });
+    let failed = core::failed(raw_summary);
     let commands: Vec<_> = displayed.into_iter().map(|row| row.value).collect();
     let thresholds = json!({
-        "RelativeThresholdPercent": options.relative_threshold_percent,
-        "AbsoluteThresholdHeartbeats": options.absolute_threshold_heartbeats,
+        "RelativeThresholdPercent": relative_threshold_percent,
+        "AbsoluteThresholdHeartbeats": absolute_threshold_heartbeats,
     });
+    Ok((summary, thresholds, commands, failed))
+}
+
+pub fn run(options: Compare, output: Output) -> Result<u8> {
+    let base = crate::model::read(&options.base_profile, "--base-profile")?;
+    let head = crate::model::read(&options.head_profile, "--head-profile")?;
+    let (summary, thresholds, commands, failed) = compare_profiles(
+        base,
+        head,
+        options.relative_threshold_percent,
+        options.absolute_threshold_heartbeats,
+    )?;
     emit(&summary, &thresholds, &commands, output)?;
     Ok(if failed { 254 } else { 0 })
 }

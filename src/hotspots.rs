@@ -1,6 +1,6 @@
-use crate::cli::{Detail, Hotspots, Output, Record, STEP_THRESHOLD_NS};
+use crate::cli::{Hotspots, Output, Record, STEP_THRESHOLD_NS};
 use crate::error::{Error, Result};
-use crate::model::{Command, File, Profile, Range, Step};
+use crate::model::{Command, Detail, File, Profile, Range, Step};
 use crate::project::{self, Targets};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -23,7 +23,7 @@ type RangeKey = (u64, u64, u64, u64);
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct Listing {
-    detail: &'static str,
+    detail: Detail,
     elapsed_ns: u64,
     commands: usize,
     files: usize,
@@ -58,7 +58,7 @@ struct Traced {
     inside: Vec<Inside>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct Inside {
     class: String,
@@ -161,17 +161,22 @@ fn inside(steps: &[Step], total: u64) -> Vec<Inside> {
             let entry = groups
                 .entry((kind, key))
                 .or_insert_with(|| (range.clone(), 0, 0));
-            entry.1 += 1;
-            entry.2 += step.elapsed_ns;
+            entry.1 = entry.1.saturating_add(1);
+            entry.2 = entry.2.saturating_add(step.elapsed_ns);
         }
     }
     let mut entries: Vec<Inside> = if groups.is_empty() {
         let mut classes: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
         for (step, _) in &nodes {
-            let children: u64 = step.children.iter().map(|child| child.elapsed_ns).sum();
+            let children = step
+                .children
+                .iter()
+                .fold(0u64, |acc, child| acc.saturating_add(child.elapsed_ns));
             let entry = classes.entry(&step.class).or_default();
-            entry.0 += 1;
-            entry.1 += step.elapsed_ns.saturating_sub(children);
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry
+                .1
+                .saturating_add(step.elapsed_ns.saturating_sub(children));
         }
         classes
             .into_iter()
@@ -264,7 +269,7 @@ fn emit(listing: &Listing, output: Output) -> Result<()> {
         writeln!(stdout, "{}", serde_json::to_string_pretty(listing)?)?;
         return Ok(());
     }
-    let steps = listing.detail == "steps";
+    let steps = listing.detail == Detail::Steps;
     let table = matches!(output, Output::Table);
     let mut rows = Vec::new();
     if table {
@@ -354,7 +359,7 @@ fn trace(
         targets
             .entry(file.path.clone())
             .or_default()
-            .push((command.range.start.line, command.range.start.column));
+            .insert((command.range.start.line, command.range.start.column));
     }
     let record = Record {
         project_dir: project_dir.to_path_buf(),
@@ -482,7 +487,7 @@ pub fn run(options: Hotspots, output: Output) -> Result<u8> {
             }
             let profile = crate::model::read(input, "--profile")?;
             profile.validate("--profile")?;
-            if profile.conditions.detail != "none" {
+            if profile.conditions.detail != Detail::None {
                 return Err(Error::target(
                     "--profile: list-hotspots ranks untraced elapsed times; use a profile recorded with --detail none",
                 ));
@@ -546,7 +551,7 @@ pub fn run(options: Hotspots, output: Output) -> Result<u8> {
         eprintln!("leanwake: {files_with_errors} files have errors");
     }
     let listing = Listing {
-        detail: detail.as_str(),
+        detail,
         elapsed_ns: total,
         commands: profile.files.iter().map(|file| file.commands.len()).sum(),
         files: profile.files.len(),

@@ -1,3 +1,4 @@
+pub use crate::model::Detail;
 use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use std::ffi::OsString;
 use std::io::Read;
@@ -72,22 +73,7 @@ fn detail(input: &str) -> Result<Detail, String> {
     Detail::from_str(value(input)?.trim(), false)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum Detail {
-    None,
-    Steps,
-}
-
-impl Detail {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Steps => "steps",
-        }
-    }
-}
-
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
 pub enum Output {
     Json,
     Text,

@@ -1,6 +1,6 @@
 use crate::cli::Output;
 use crate::error::{Error, Result};
-use crate::model::{Profile, at_least_ms};
+use crate::model::{Detail, Profile, at_least_ms};
 use serde_json::json;
 use std::io::Write;
 
@@ -12,7 +12,7 @@ pub fn run(
     min_ms: u64,
     output: Output,
 ) -> Result<u8> {
-    if profile.conditions.detail != "steps" {
+    if profile.conditions.detail != Detail::Steps {
         return Err(Error::target("list-steps requires Conditions.Detail=steps"));
     }
     let mut matches = profile

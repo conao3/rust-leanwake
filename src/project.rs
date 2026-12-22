@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{
     Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -109,10 +109,49 @@ fn parse_json_stream(bytes: &[u8]) -> Result<Vec<Value>> {
         .collect()
 }
 
-fn visit(root: &Path, path: &Path, files: &mut BTreeSet<PathBuf>) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Default,
+    ExplicitPath,
+    Checkpoint,
+}
+
+impl Selection {
+    fn error(self, message: String) -> Error {
+        match self {
+            Self::Checkpoint => Error::target(format!("--profile: {message}")),
+            Self::Default | Self::ExplicitPath => Error::parameter(message),
+        }
+    }
+
+    fn outside_error(self) -> Error {
+        match self {
+            Self::Checkpoint => {
+                Error::target("--profile: source path must stay inside --project-dir")
+            }
+            Self::Default | Self::ExplicitPath => {
+                Error::parameter("--paths must stay inside --project-dir")
+            }
+        }
+    }
+
+    fn fs_error(self, path: &Path, error: std::io::Error) -> Error {
+        match self {
+            Self::Checkpoint => Error::target(format!("--profile: {}: {error}", path.display())),
+            Self::Default | Self::ExplicitPath => Error::io(path, error),
+        }
+    }
+}
+
+fn visit(
+    root: &Path,
+    path: &Path,
+    files: &mut BTreeSet<PathBuf>,
+    selection: Selection,
+) -> Result<()> {
     let relative = path
         .strip_prefix(root)
-        .map_err(|_| Error::parameter("--paths must stay inside --project-dir"))?;
+        .map_err(|_| selection.outside_error())?;
     let mut cursor = root.to_path_buf();
     for part in relative.components() {
         match part {
@@ -124,15 +163,15 @@ fn visit(root: &Path, path: &Path, files: &mut BTreeSet<PathBuf>) -> Result<()> 
             }
             std::path::Component::ParentDir => {
                 if cursor == root {
-                    return Err(Error::parameter("--paths must stay inside --project-dir"));
+                    return Err(selection.outside_error());
                 }
                 cursor.pop();
             }
             std::path::Component::CurDir => continue,
-            _ => return Err(Error::parameter("invalid source path")),
+            _ => return Err(selection.error("invalid source path".into())),
         }
         if std::fs::symlink_metadata(&cursor)
-            .map_err(|e| Error::parameter(format!("{}: {e}", cursor.display())))?
+            .map_err(|e| selection.error(format!("{}: {e}", cursor.display())))?
             .file_type()
             .is_symlink()
         {
@@ -140,23 +179,36 @@ fn visit(root: &Path, path: &Path, files: &mut BTreeSet<PathBuf>) -> Result<()> 
         }
     }
     let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| Error::parameter(format!("{}: {e}", path.display())))?;
+        .map_err(|e| selection.error(format!("{}: {e}", path.display())))?;
     if meta.file_type().is_symlink() {
         return Ok(());
     }
-    let absolute = path.canonicalize().map_err(|e| Error::io(path, e))?;
+    let absolute = path
+        .canonicalize()
+        .map_err(|e| selection.fs_error(path, e))?;
     if !absolute.starts_with(root) {
-        return Err(Error::parameter("--paths must stay inside --project-dir"));
+        return Err(selection.outside_error());
     }
     if meta.is_dir() {
-        for entry in std::fs::read_dir(path).map_err(|e| Error::io(path, e))? {
-            let entry = entry.map_err(|e| Error::io(path, e))?;
+        let child_selection = match selection {
+            Selection::ExplicitPath => Selection::Default,
+            other => other,
+        };
+        for entry in std::fs::read_dir(path).map_err(|e| selection.fs_error(path, e))? {
+            let entry = entry.map_err(|e| selection.fs_error(path, e))?;
             if !entry.file_name().to_string_lossy().starts_with('.') {
-                visit(root, &entry.path(), files)?;
+                visit(root, &entry.path(), files, child_selection)?;
             }
         }
-    } else if meta.is_file() && path.extension().is_some_and(|x| x == "lean") {
-        files.insert(absolute);
+    } else if meta.is_file() {
+        if path.extension().is_some_and(|x| x == "lean") {
+            files.insert(absolute);
+        }
+    } else if selection == Selection::ExplicitPath {
+        return Err(Error::parameter(format!(
+            "--paths ({}): not a regular file or directory",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -189,13 +241,16 @@ fn prepare(
                 let path: PathBuf = serde_json::from_value(value)?;
                 let path = root.join(path);
                 if path.starts_with(root) {
-                    visit(root, &path, &mut files)?;
+                    visit(root, &path, &mut files, Selection::Default)?;
                 }
             }
         }
     } else {
         for path in &options.paths {
-            visit(root, &root.join(path), &mut files)?;
+            if path.is_absolute() {
+                return Err(Error::parameter("--paths must stay inside --project-dir"));
+            }
+            visit(root, &root.join(path), &mut files, Selection::ExplicitPath)?;
         }
     }
     if files.is_empty() {
@@ -439,21 +494,102 @@ fn measure(ctx: &MeasureContext<'_>, response_path: &Path, file: &Prepared) -> R
     Ok(measured)
 }
 
-pub type Targets = BTreeMap<String, Vec<(u64, u64)>>;
+pub type Targets = BTreeMap<String, BTreeSet<(u64, u64)>>;
 
-pub fn record(options: &Record, targets: Option<&Targets>) -> Result<Profile> {
-    let root = options.project_dir.canonicalize().map_err(|e| {
-        Error::parameter(format!(
-            "--project-dir ({}): {e}",
-            options.project_dir.display()
-        ))
-    })?;
+fn resolve_project_root(project_dir: &Path) -> Result<PathBuf> {
+    let root = project_dir
+        .canonicalize()
+        .map_err(|e| Error::parameter(format!("--project-dir ({}): {e}", project_dir.display())))?;
+    if !root.is_dir() {
+        return Err(Error::parameter(format!(
+            "--project-dir ({}): not a directory",
+            project_dir.display()
+        )));
+    }
     let toolchain_path = root.join("lean-toolchain");
     let toolchain = std::fs::read_to_string(&toolchain_path)
         .map_err(|e| Error::target(format!("{}: {e}", toolchain_path.display())))?;
     if toolchain.trim() != "leanprover/lean4:v4.35.0" {
-        return Err(Error::target("project must use leanprover/lean4:v4.35.0"));
+        return Err(Error::target(format!(
+            "{}: project must use leanprover/lean4:v4.35.0",
+            toolchain_path.display()
+        )));
     }
+    Ok(root)
+}
+
+fn check_lean_version() -> Result<String> {
+    let version = String::from_utf8(process::checked(Command::new("lean").arg("--version"))?)
+        .map_err(|e| Error::internal(e.to_string()))?;
+    let version = version.trim().to_owned();
+    if !version.starts_with("Lean (version 4.35.0,") {
+        return Err(Error::target(format!("unsupported toolchain: {version}")));
+    }
+    Ok(version)
+}
+
+fn run_workers<T: Send, F: Fn(usize) -> Result<T> + Sync>(
+    count: usize,
+    jobs: usize,
+    task: F,
+) -> Result<Vec<T>> {
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let results = Mutex::new(Vec::with_capacity(count));
+    let mut panicked = false;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..jobs.min(count) {
+            handles.push(scope.spawn(|| {
+                loop {
+                    if aborted.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= count {
+                        break;
+                    }
+                    if aborted.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let result = task(index);
+                    if result.is_err() {
+                        aborted.store(true, Ordering::Relaxed);
+                    }
+                    results
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push((index, result));
+                }
+            }));
+        }
+        for handle in handles {
+            if handle.join().is_err() {
+                aborted.store(true, Ordering::Relaxed);
+                panicked = true;
+            }
+        }
+    });
+    let mut results = results
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    results.sort_by_key(|(index, _)| *index);
+    for (_, result) in &results {
+        if let Err(error) = result {
+            return Err(Error {
+                code: error.code,
+                message: error.message.clone(),
+            });
+        }
+    }
+    if panicked {
+        return Err(Error::internal("worker panicked"));
+    }
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+pub fn record(options: &Record, targets: Option<&Targets>) -> Result<Profile> {
+    let root = resolve_project_root(&options.project_dir)?;
     let adapter_raw = PathBuf::from(std::env::var_os("LEANWAKE_ADAPTER").ok_or_else(|| {
         Error::internal(
             "LEANWAKE_ADAPTER is required; build native helpers with 'make -C native build' and export LEANWAKE_ADAPTER=/path/to/leanwake-adapter, or run via 'nix run'",
@@ -477,11 +613,7 @@ pub fn record(options: &Record, targets: Option<&Targets>) -> Result<Profile> {
             helper.display()
         )));
     }
-    let version = String::from_utf8(process::checked(Command::new("lean").arg("--version"))?)
-        .map_err(|e| Error::internal(e.to_string()))?;
-    if !version.starts_with("Lean (version 4.35.0,") {
-        return Err(Error::target(format!("unsupported toolchain: {version}")));
-    }
+    let version = check_lean_version()?;
     let (files, environment) = prepare(options, &root, &helper)?;
     let response_dir = ResponseDir::create()?;
     let ctx = MeasureContext {
@@ -491,79 +623,66 @@ pub fn record(options: &Record, targets: Option<&Targets>) -> Result<Profile> {
         options,
         targets,
     };
-    let next = AtomicUsize::new(0);
-    let results = Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for _ in 0..options.jobs.min(files.len()) {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(file) = files.get(index) else {
-                        break;
-                    };
-                    let response_path = response_dir.0.join(format!("response-{index}.json"));
-                    let result = measure(&ctx, &response_path, file);
-                    results.lock().unwrap().push((index, result));
-                }
-            });
-        }
-    });
-    let mut results = results
-        .into_inner()
-        .map_err(|_| Error::internal("worker panicked"))?;
-    results.sort_by_key(|(index, _)| *index);
-    let files = results
-        .into_iter()
-        .map(|(_, result)| result)
-        .collect::<Result<Vec<_>>>()?;
+    let files = run_workers(files.len(), options.jobs, |index| {
+        let response_path = response_dir.0.join(format!("response-{index}.json"));
+        measure(&ctx, &response_path, &files[index])
+    })?;
     Ok(Profile {
         schema_version: crate::model::SCHEMA_VERSION,
         tool: Tool {
             name: "leanwake".into(),
             version: env!("CARGO_PKG_VERSION").into(),
         },
-        toolchain: version.trim().into(),
+        toolchain: version,
         conditions: Conditions {
             r#async: false,
-            detail: options.detail.as_str().into(),
+            detail: options.detail,
         },
         files,
     })
 }
 
 pub fn validate_checkpoint(profile: &Profile, project_dir: &Path) -> Result<()> {
-    let root = project_dir
-        .canonicalize()
-        .map_err(|e| Error::io(project_dir, e))?;
-    let toolchain_path = root.join("lean-toolchain");
-    let toolchain =
-        std::fs::read_to_string(&toolchain_path).map_err(|e| Error::io(&toolchain_path, e))?;
-    if toolchain.trim() != "leanprover/lean4:v4.35.0" {
-        return Err(Error::target("project must use leanprover/lean4:v4.35.0"));
-    }
-    let version = String::from_utf8(process::checked(Command::new("lean").arg("--version"))?)
-        .map_err(|e| Error::internal(e.to_string()))?;
-    if !version.starts_with("Lean (version 4.35.0,") || profile.toolchain != version.trim() {
+    let root = resolve_project_root(project_dir)?;
+    let version = check_lean_version()?;
+    if profile.toolchain != version {
         return Err(Error::target(
             "--profile: Toolchain differs from project Lean",
         ));
     }
     for file in &profile.files {
-        let path = root.join(&file.path);
-        let mut selected = BTreeSet::new();
-        visit(&root, &path, &mut selected)?;
-        if selected.len() != 1
-            || !selected.contains(&path.canonicalize().map_err(|e| Error::io(&path, e))?)
-        {
+        if Path::new(&file.path).is_absolute() {
             return Err(Error::target(format!(
                 "--profile: invalid source path {}",
                 file.path
             )));
         }
-        let bytes = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
+        let path = root.join(&file.path);
+        let mut selected = BTreeSet::new();
+        visit(&root, &path, &mut selected, Selection::Checkpoint)?;
+        if selected.len() != 1 {
+            return Err(Error::target(format!(
+                "--profile: invalid source path {}",
+                file.path
+            )));
+        }
+        let canonical = selected.into_iter().next().unwrap();
+        let normalized = canonical
+            .strip_prefix(&root)
+            .ok()
+            .and_then(|rel| rel.to_str())
+            .map(|rel| rel.replace('\\', "/"));
+        if normalized.as_deref() != Some(file.path.as_str()) {
+            return Err(Error::target(format!(
+                "--profile: invalid source path {}",
+                file.path
+            )));
+        }
+        let bytes = std::fs::read(&canonical)
+            .map_err(|e| Error::target(format!("--profile: {}: {e}", canonical.display())))?;
         if sha256(&bytes) != file.source_sha256 {
             return Err(Error::target(format!(
-                "source changed since recording: {}",
+                "--profile: source changed since recording: {}",
                 file.path
             )));
         }

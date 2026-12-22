@@ -1,5 +1,23 @@
 use crate::error::{Error, Result};
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Detail {
+    None,
+    Steps,
+}
+
+impl Detail {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Steps => "steps",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
@@ -22,7 +40,7 @@ pub struct Tool {
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct Conditions {
     pub r#async: bool,
-    pub detail: String,
+    pub detail: Detail,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -50,14 +68,14 @@ pub struct Command {
     pub steps: Option<Vec<Step>>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct Range {
     pub start: Position,
     pub end: Position,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct Position {
     pub line: u64,
@@ -88,8 +106,9 @@ pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct Version {
+struct Probe {
     schema_version: serde_json::Value,
+    conditions: Option<serde_json::Value>,
 }
 
 fn format_read_error(input: &str, parameter: &str, error: serde_json::Error) -> Error {
@@ -104,15 +123,40 @@ fn format_read_error(input: &str, parameter: &str, error: serde_json::Error) -> 
 }
 
 pub fn read(input: &str, parameter: &str) -> Result<Profile> {
-    let version: Version = crate::json_io::read(input.as_bytes())
-        .map_err(|e| format_read_error(input, parameter, e))?;
-    if version.schema_version != SCHEMA_VERSION {
-        return Err(Error::target(format!(
-            "{parameter}: unsupported SchemaVersion={}; this leanwake reads SchemaVersion={SCHEMA_VERSION}, so record the profile again",
-            version.schema_version
-        )));
+    match crate::json_io::read::<Profile>(input.as_bytes()) {
+        Ok(profile) => {
+            if profile.schema_version != SCHEMA_VERSION {
+                return Err(Error::target(format!(
+                    "{parameter}: unsupported SchemaVersion={}; this leanwake reads SchemaVersion={SCHEMA_VERSION}, so record the profile again",
+                    profile.schema_version
+                )));
+            }
+            Ok(profile)
+        }
+        Err(error) => {
+            if let Ok(probe) = crate::json_io::read::<Probe>(input.as_bytes()) {
+                if probe.schema_version != SCHEMA_VERSION {
+                    return Err(Error::target(format!(
+                        "{parameter}: unsupported SchemaVersion={}; this leanwake reads SchemaVersion={SCHEMA_VERSION}, so record the profile again",
+                        probe.schema_version
+                    )));
+                }
+                if error.to_string().contains("unknown variant")
+                    && let Some(conditions) = probe.conditions
+                    && conditions
+                        .get("Detail")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|detail| !matches!(detail, "none" | "steps"))
+                {
+                    return Err(Error::target(format!(
+                        "{parameter}: unsupported Conditions={}",
+                        serde_json::to_string(&conditions)?
+                    )));
+                }
+            }
+            Err(format_read_error(input, parameter, error))
+        }
     }
-    crate::json_io::read(input.as_bytes()).map_err(|e| format_read_error(input, parameter, e))
 }
 
 pub fn at_least_ms(elapsed_ns: u64, min_ms: u64) -> bool {
@@ -140,18 +184,37 @@ impl Profile {
     }
 
     pub fn validate(&self, side: &str) -> Result<()> {
-        if self.conditions.r#async || !matches!(self.conditions.detail.as_str(), "none" | "steps") {
+        if self.conditions.r#async {
             return Err(Error::target(format!(
                 "{side}: unsupported Conditions={}",
                 serde_json::to_string(&self.conditions)?
             )));
         }
+        let mut keys = BTreeSet::new();
+        let mut starts = BTreeSet::new();
         for file in &self.files {
             for command in &file.commands {
-                if command.steps.is_some() != (self.conditions.detail == "steps") {
+                if command.steps.is_some() != (self.conditions.detail == Detail::Steps) {
                     return Err(Error::target(format!(
                         "{side}: Steps disagree with Conditions.Detail for Path {:?}, Key {:?}",
                         file.path, command.key
+                    )));
+                }
+                if !keys.insert((file.path.as_str(), command.key.as_str())) {
+                    return Err(Error::target(format!(
+                        "{side}: duplicate Path {:?}, Key {:?}",
+                        file.path, command.key
+                    )));
+                }
+                let start = (
+                    file.path.as_str(),
+                    command.range.start.line,
+                    command.range.start.column,
+                );
+                if !starts.insert(start) {
+                    return Err(Error::target(format!(
+                        "{side}: duplicate command start {}:{} in Path {:?}",
+                        command.range.start.line, command.range.start.column, file.path
                     )));
                 }
             }

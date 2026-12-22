@@ -123,22 +123,46 @@ fn run(cli: Cli) -> Result<u8> {
                 if path.as_os_str().is_empty() {
                     return Err(Error::parameter("--output-file must not be empty"));
                 }
+                if path.is_dir() {
+                    return Err(Error::internal(format!(
+                        "{}: is a directory",
+                        path.display()
+                    )));
+                }
+                let Some(file_name) = path.file_name() else {
+                    return Err(Error::internal(format!(
+                        "{}: invalid output file path",
+                        path.display()
+                    )));
+                };
                 let parent = path
                     .parent()
                     .filter(|dir| !dir.as_os_str().is_empty())
                     .unwrap_or_else(|| std::path::Path::new("."));
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("profile.json");
-                let temp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&temp)
-                    .map_err(|e| Error::internal(format!("{}: {e}", path.display())))?;
-                Some((path, temp, file))
+                let name = file_name.to_string_lossy();
+                let mut opened = None;
+                for attempt in 0..64usize {
+                    let temp = parent.join(format!(".{name}.{}.{attempt}.tmp", std::process::id()));
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&temp)
+                    {
+                        Ok(file) => {
+                            opened = Some((path, temp, file));
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(Error::internal(format!("{}: {e}", path.display()))),
+                    }
+                }
+                let Some(staged) = opened else {
+                    return Err(Error::internal(format!(
+                        "{}: cannot allocate temporary output file",
+                        path.display()
+                    )));
+                };
+                Some(staged)
             } else {
                 None
             };

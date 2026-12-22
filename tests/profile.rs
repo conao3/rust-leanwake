@@ -746,13 +746,16 @@ fn synthetic_profile(entries: &[(&str, &str, u64)]) -> Value {
         "Tool": {"Name": "leanwake", "Version": "0.2.0"},
         "Toolchain": "Lean (version 4.35.0, Release)",
         "Conditions": {"Async": false, "Detail": "none"},
-        "Files": entries.iter().map(|(path, key, heartbeats)| json!({
-            "Path": path, "Module": "Fixture", "SourceSha256": "unused",
-            "HasErrors": false, "ImportElapsedNs": 0,
-            "Commands": [{"Key": key, "Kind": "declaration", "Names": [key],
-                "Range": {"Start": {"Line": 1, "Column": 0}, "End": {"Line": 2, "Column": 0}},
-                "Heartbeats": heartbeats, "ElapsedNs": 0, "HasErrors": false}]
-        })).collect::<Vec<_>>()
+        "Files": entries.iter().enumerate().map(|(index, (path, key, heartbeats))| {
+            let line = (index as u64) * 2 + 1;
+            json!({
+                "Path": path, "Module": "Fixture", "SourceSha256": "unused",
+                "HasErrors": false, "ImportElapsedNs": 0,
+                "Commands": [{"Key": key, "Kind": "declaration", "Names": [key],
+                    "Range": {"Start": {"Line": line, "Column": 0}, "End": {"Line": line + 1, "Column": 0}},
+                    "Heartbeats": heartbeats, "ElapsedNs": 0, "HasErrors": false}]
+            })
+        }).collect::<Vec<_>>()
     })
 }
 
@@ -775,6 +778,8 @@ fn command_and_file_filters_apply_before_limit_and_use_inclusive_costs() {
     files[4]["Commands"][0]["ElapsedNs"] = json!(2_000_000);
     let mut extra = files[4]["Commands"][0].clone();
     extra["Key"] = json!("extra");
+    extra["Range"]["Start"]["Line"] = json!(99);
+    extra["Range"]["End"]["Line"] = json!(100);
     extra["Heartbeats"] = json!(1);
     extra["ElapsedNs"] = json!(100_000);
     files[4]["Commands"].as_array_mut().unwrap().push(extra);
@@ -887,8 +892,11 @@ fn large_comparisons_match_by_file_and_key_without_losing_entries() {
                 file["Commands"] = Value::Array(
                     (0..500)
                         .map(|command| {
+                            let line = (command as u64) * 2 + 1;
                             let mut entry = template.clone();
                             entry["Key"] = json!(format!("command{command:03}"));
+                            entry["Range"]["Start"]["Line"] = json!(line);
+                            entry["Range"]["End"]["Line"] = json!(line + 1);
                             entry
                         })
                         .collect(),
@@ -1851,8 +1859,11 @@ fn single_file_comparisons_handle_twenty_thousand_commands() {
     profile["Files"][0]["Commands"] = Value::Array(
         (0..20_000)
             .map(|index| {
+                let line = (index as u64) * 2 + 1;
                 let mut command = template.clone();
                 command["Key"] = json!(format!("command{index}"));
+                command["Range"]["Start"]["Line"] = json!(line);
+                command["Range"]["End"]["Line"] = json!(line + 1);
                 command
             })
             .collect(),
@@ -2974,4 +2985,220 @@ moreLeanArgs = ["-D=bad"]
     assert_code(&output, 254);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("invalid Lean option"), "{stderr}");
+}
+
+#[test]
+fn checkpoint_validation_unifies_exit_codes_and_rejects_noncanonical_paths_and_duplicates() {
+    let root = fixture("hotspots");
+    assert_code(&lake_build(&root), 0);
+    let profile = record(&root, 0);
+    let profile_path = root.join("checkpoint.json");
+    std::fs::write(&profile_path, profile.to_string()).unwrap();
+    let uri = format!("file://{}", profile_path.display());
+
+    let missing_dir = root.join("no-such-project");
+    let out = cli(&[
+        "profile",
+        "list-hotspots",
+        "--profile",
+        &uri,
+        "--project-dir",
+        missing_dir.to_str().unwrap(),
+    ]);
+    assert_code(&out, 252);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--project-dir") && stderr.contains("no-such-project"),
+        "{stderr}"
+    );
+
+    let file_as_dir = root.join("Hot.lean");
+    let out = cli(&[
+        "profile",
+        "list-hotspots",
+        "--profile",
+        &uri,
+        "--project-dir",
+        file_as_dir.to_str().unwrap(),
+    ]);
+    assert_code(&out, 252);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--project-dir"), "{stderr}");
+
+    let abs_inside = root.canonicalize().unwrap().join("Hot.lean");
+    for bad_path in [
+        "./Hot.lean".to_owned(),
+        "Hot/../Hot.lean".to_owned(),
+        "../outside.lean".to_owned(),
+        "Hot/Deleted.lean".to_owned(),
+        abs_inside.to_string_lossy().into_owned(),
+        "/etc/hosts".to_owned(),
+    ] {
+        let mut mutated = profile.clone();
+        mutated["Files"][0]["Path"] = json!(bad_path);
+        let bad_file = root.join("bad-checkpoint.json");
+        std::fs::write(&bad_file, mutated.to_string()).unwrap();
+        let out = cli(&[
+            "profile",
+            "list-hotspots",
+            "--profile",
+            &format!("file://{}", bad_file.display()),
+            "--project-dir",
+            root.to_str().unwrap(),
+        ]);
+        assert_code(&out, 254);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--profile:"), "{bad_path}: {stderr}");
+    }
+
+    let toolchain_file = root.join("lean-toolchain");
+    let saved_toolchain = std::fs::read_to_string(&toolchain_file).unwrap();
+    std::fs::remove_file(&toolchain_file).unwrap();
+    let out = cli(&[
+        "profile",
+        "list-hotspots",
+        "--profile",
+        &uri,
+        "--project-dir",
+        root.to_str().unwrap(),
+    ]);
+    assert_code(&out, 254);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("lean-toolchain"), "{stderr}");
+    std::fs::write(&toolchain_file, saved_toolchain).unwrap();
+
+    let mut dup_key = synthetic_profile(&[("A.lean", "same", 10), ("A.lean", "same", 20)]);
+    let mut dup_start = synthetic_profile(&[("A.lean", "first", 10), ("A.lean", "second", 20)]);
+    dup_start["Files"][1]["Commands"][0]["Range"]["Start"] = json!({"Line": 1, "Column": 0});
+    for (bad, expected_fragment) in [
+        (&mut dup_key, "duplicate Path"),
+        (&mut dup_start, "duplicate command start"),
+    ] {
+        let text = bad.to_string();
+        for args in [
+            vec!["profile", "list-files", "--profile", &text],
+            vec!["profile", "list-commands", "--profile", &text],
+            vec!["profile", "list-hotspots", "--profile", &text],
+            vec![
+                "profile",
+                "compare-profiles",
+                "--base-profile",
+                &text,
+                "--head-profile",
+                &text,
+            ],
+        ] {
+            let out = cli(&args);
+            assert_code(&out, 254);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(expected_fragment), "{args:?}: {stderr}");
+        }
+        let mut steps_bad = bad.clone();
+        steps_bad["Conditions"]["Detail"] = json!("steps");
+        for file in steps_bad["Files"].as_array_mut().unwrap() {
+            for cmd in file["Commands"].as_array_mut().unwrap() {
+                cmd["Steps"] = json!([]);
+            }
+        }
+        let steps_text = steps_bad.to_string();
+        let out = cli(&[
+            "profile",
+            "list-steps",
+            "--profile",
+            &steps_text,
+            "--path",
+            "A.lean",
+            "--key",
+            "first",
+        ]);
+        assert_code(&out, 254);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected_fragment),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let legacy_with_unknown = json!({
+        "SchemaVersion": 1,
+        "LegacyField": "kept-in-v1",
+        "Files": []
+    });
+    let out = cli(&[
+        "profile",
+        "list-files",
+        "--profile",
+        &legacy_with_unknown.to_string(),
+    ]);
+    assert_code(&out, 254);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("SchemaVersion=1"));
+
+    let mut unknown_detail = synthetic_profile(&[("A.lean", "k", 1)]);
+    unknown_detail["Conditions"]["Detail"] = json!("bogus");
+    let out = cli(&[
+        "profile",
+        "list-files",
+        "--profile",
+        &unknown_detail.to_string(),
+    ]);
+    assert_code(&out, 254);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported Conditions="));
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_aborts_unstarted_files_when_source_changes_during_measurement() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = fixture("good");
+    let real_adapter = PathBuf::from(std::env::var_os("LEANWAKE_ADAPTER").unwrap())
+        .canonicalize()
+        .unwrap();
+    let helper_dir = root.join("abort-bin");
+    std::fs::create_dir_all(&helper_dir).unwrap();
+    std::os::unix::fs::symlink(
+        real_adapter.parent().unwrap().join("leanwake-project"),
+        helper_dir.join("leanwake-project"),
+    )
+    .unwrap();
+    let invocations = root.join("invocations.log");
+    let mock_adapter = helper_dir.join("leanwake-adapter");
+    std::fs::write(
+        &mock_adapter,
+        format!(
+            "#!/usr/bin/env python3\nimport json, subprocess, sys\nline = sys.stdin.readline()\nreq = json.loads(line)\nwith open(r'{}', 'a') as log:\n    log.write(req['path'] + '\\n')\nwith open(req['path'], 'a') as src:\n    src.write('\\n-- mutated during measurement\\n')\nsys.exit(subprocess.run([r'{}'], input=line, text=True).returncode)\n",
+            invocations.display(),
+            real_adapter.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+        .args([
+            "profile",
+            "record-profile",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--jobs",
+            "1",
+        ])
+        .env("LEANWAKE_ADAPTER", &mock_adapter)
+        .output()
+        .unwrap();
+    assert_code(&output, 254);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("source changed during measurement"),
+        "{stderr}"
+    );
+    let started: Vec<_> = std::fs::read_to_string(&invocations)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        started.len(),
+        1,
+        "unstarted files were not aborted: {started:?}"
+    );
 }
