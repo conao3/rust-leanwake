@@ -2502,3 +2502,295 @@ fn comparisons_satisfy_shuffle_invariance_and_swap_symmetry() {
         }
     }
 }
+
+#[test]
+fn spawned_subprocess_stdout_flows_to_stderr_without_breaking_json_protocol() {
+    let root = fixture("good");
+    std::fs::write(
+        root.join("Sample/Noise.lean"),
+        "import Lean\nrun_cmd do\n  let child <- IO.Process.spawn { cmd := \"echo\", args := #[\"noise\"] }\n  discard child.wait\ntheorem afterNoise : True := True.intro\n",
+    )
+    .unwrap();
+    let output = cli(&[
+        "profile",
+        "record-profile",
+        "--project-dir",
+        root.to_str().unwrap(),
+        "--paths",
+        "Sample/Basic.lean",
+        "Sample/Noise.lean",
+    ]);
+    assert_code(&output, 0);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("noise"), "{stderr}");
+    let profile: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(profile["Files"].as_array().unwrap().len(), 2);
+    assert!(
+        profile["Files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|file| file["HasErrors"] == false)
+    );
+    let rows = commands(&profile);
+    assert!(rows.iter().any(|row| row["Key"] == "afterNoise"));
+    assert!(rows.iter().any(|row| row["Key"] == "Sample.answer"));
+}
+
+#[cfg(unix)]
+#[test]
+fn adapter_version_and_protocol_mismatches_fail_while_malformed_responses_mark_failed_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = fixture("good");
+    let real_adapter = PathBuf::from(std::env::var_os("LEANWAKE_ADAPTER").unwrap())
+        .canonicalize()
+        .unwrap();
+    let helper_dir = root.join("mock-bin");
+    std::fs::create_dir_all(&helper_dir).unwrap();
+    std::os::unix::fs::symlink(
+        real_adapter.parent().unwrap().join("leanwake-project"),
+        helper_dir.join("leanwake-project"),
+    )
+    .unwrap();
+    let mock_adapter = helper_dir.join("leanwake-adapter");
+    let write_mock = |body: &str| {
+        std::fs::write(
+            &mock_adapter,
+            format!("#!/usr/bin/env python3\nimport json, os, subprocess, sys\n{body}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    write_mock(
+        "req = json.loads(sys.stdin.readline())\nwith open(req['responsePath'], 'w') as f:\n    json.dump({'ProtocolVersion': 1, 'AdapterVersion': '0.0.0'}, f)",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+        .args([
+            "profile",
+            "record-profile",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--paths",
+            "Sample/Basic.lean",
+        ])
+        .env("LEANWAKE_ADAPTER", &mock_adapter)
+        .output()
+        .unwrap();
+    assert_code(&output, 255);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("adapter version mismatch") && stderr.contains("0.0.0"),
+        "{stderr}"
+    );
+
+    write_mock(
+        "req = json.loads(sys.stdin.readline())\nwith open(req['responsePath'], 'w') as f:\n    json.dump({'ProtocolVersion': 99, 'AdapterVersion': '0.2.1'}, f)",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+        .args([
+            "profile",
+            "record-profile",
+            "--project-dir",
+            root.to_str().unwrap(),
+            "--paths",
+            "Sample/Basic.lean",
+        ])
+        .env("LEANWAKE_ADAPTER", &mock_adapter)
+        .output()
+        .unwrap();
+    assert_code(&output, 255);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("adapter protocol mismatch") && stderr.contains("99"),
+        "{stderr}"
+    );
+
+    let direct_resp = helper_dir.join("direct-protocol.json");
+    let mut direct = Command::new(&real_adapter)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let bad_req = json!({
+            "protocolVersion": 99,
+            "responsePath": direct_resp,
+            "path": "Sample/Basic.lean",
+            "setup": {
+                "name": "Sample.Basic",
+                "isModule": false,
+                "imports": null,
+                "importArts": {},
+                "dynlibs": [],
+                "plugins": [],
+                "options": {}
+            },
+            "arguments": [],
+            "detail": "none",
+            "stepThresholdNs": 100000,
+            "captureThresholdMs": 0,
+            "traceStarts": null
+        });
+        writeln!(direct.stdin.take().unwrap(), "{bad_req}").unwrap();
+    }
+    let direct_out = direct.wait_with_output().unwrap();
+    assert!(!direct_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&direct_out.stderr)
+            .contains("unsupported adapter protocol version 99")
+    );
+    let envelope: Value = serde_json::from_slice(&std::fs::read(&direct_resp).unwrap()).unwrap();
+    assert_eq!(envelope["ProtocolVersion"], 1);
+    assert_eq!(envelope["AdapterVersion"], env!("CARGO_PKG_VERSION"));
+
+    write_mock(&format!(
+        "line = sys.stdin.readline()\nreq = json.loads(line)\nif req['path'] == 'Sample/Basic.lean':\n    with open(req['responsePath'], 'w') as f:\n        f.write('not-json')\nelse:\n    sys.exit(subprocess.run([r'{}'], input=line, text=True).returncode)",
+        real_adapter.display()
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+        .args([
+            "profile",
+            "record-profile",
+            "--project-dir",
+            root.to_str().unwrap(),
+        ])
+        .env("LEANWAKE_ADAPTER", &mock_adapter)
+        .output()
+        .unwrap();
+    assert_code(&output, 254);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid adapter response for Sample/Basic.lean"),
+        "{stderr}"
+    );
+    let profile: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let files = profile["Files"].as_array().unwrap();
+    let broken = files
+        .iter()
+        .find(|f| f["Path"] == "Sample/Basic.lean")
+        .unwrap();
+    assert_eq!(broken["HasErrors"], true);
+    assert_eq!(broken["Commands"], json!([]));
+    assert!(
+        files
+            .iter()
+            .any(|f| f["Path"] != "Sample/Basic.lean" && f["HasErrors"] == false)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_helpers_and_invalid_utf8_sources_report_contextual_errors() {
+    let root = fixture("good");
+    let output = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+        .args([
+            "profile",
+            "record-profile",
+            "--project-dir",
+            root.to_str().unwrap(),
+        ])
+        .env_remove("LEANWAKE_ADAPTER")
+        .output()
+        .unwrap();
+    assert_code(&output, 255);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("LEANWAKE_ADAPTER is required") && stderr.contains("make -C native build"),
+        "{stderr}"
+    );
+
+    let missing_adapter = root.join("missing-leanwake-adapter");
+    let output = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+        .args([
+            "profile",
+            "record-profile",
+            "--project-dir",
+            root.to_str().unwrap(),
+        ])
+        .env("LEANWAKE_ADAPTER", &missing_adapter)
+        .output()
+        .unwrap();
+    assert_code(&output, 255);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("missing-leanwake-adapter"), "{stderr}");
+
+    let lonely_dir = root.join("lonely-adapter");
+    std::fs::create_dir_all(&lonely_dir).unwrap();
+    let lonely_adapter = lonely_dir.join("leanwake-adapter");
+    std::fs::write(&lonely_adapter, "#!/bin/sh\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+        .args([
+            "profile",
+            "record-profile",
+            "--project-dir",
+            root.to_str().unwrap(),
+        ])
+        .env("LEANWAKE_ADAPTER", &lonely_adapter)
+        .output()
+        .unwrap();
+    assert_code(&output, 255);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("leanwake-project"), "{stderr}");
+
+    let lonely_host_dir = root.join("lonely-host");
+    std::fs::create_dir_all(&lonely_host_dir).unwrap();
+    let lonely_host = lonely_host_dir.join("leanwake");
+    std::fs::copy(env!("CARGO_BIN_EXE_leanwake"), &lonely_host).unwrap();
+    let output = Command::new(&lonely_host)
+        .args([
+            "profile",
+            "record-profile",
+            "--project-dir",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_code(&output, 255);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("leanwake-supervisor must sit next to leanwake"),
+        "{stderr}"
+    );
+
+    let latin1 = root.join("Sample/Latin1.lean");
+    let raw_bytes = b"def bad : Nat := 1\n-- \xff\xfe\n";
+    std::fs::write(&latin1, raw_bytes).unwrap();
+    let output = cli(&[
+        "profile",
+        "record-profile",
+        "--project-dir",
+        root.to_str().unwrap(),
+        "--paths",
+        "Sample/Basic.lean",
+        "Sample/Latin1.lean",
+    ]);
+    assert_code(&output, 254);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Sample/Latin1.lean") && stderr.contains("UTF-8"),
+        "{stderr}"
+    );
+    let profile: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let files = profile["Files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    let bad_file = files
+        .iter()
+        .find(|f| f["Path"] == "Sample/Latin1.lean")
+        .unwrap();
+    assert_eq!(bad_file["HasErrors"], true);
+    assert_eq!(bad_file["Commands"], json!([]));
+    let expected_hash: String = Sha256::digest(raw_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(bad_file["SourceSha256"], expected_hash);
+    let good_file = files
+        .iter()
+        .find(|f| f["Path"] == "Sample/Basic.lean")
+        .unwrap();
+    assert_eq!(good_file["HasErrors"], false);
+    assert!(!good_file["Commands"].as_array().unwrap().is_empty());
+}

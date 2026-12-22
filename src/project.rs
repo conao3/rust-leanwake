@@ -13,6 +13,36 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+const PROTOCOL_VERSION: u32 = 1;
+static NEXT_RESPONSE_DIR: AtomicUsize = AtomicUsize::new(0);
+
+struct ResponseDir(PathBuf);
+
+impl ResponseDir {
+    fn create() -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let base = std::env::temp_dir();
+        for attempt in 0..64usize {
+            let seq = NEXT_RESPONSE_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("leanwake-{}-{seq}-{attempt}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::io(&dir, e)),
+            }
+        }
+        Err(Error::internal(
+            "cannot allocate temporary response directory",
+        ))
+    }
+}
+
+impl Drop for ResponseDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Metadata {
@@ -30,11 +60,26 @@ struct ProjectInfo {
     environment: HashMap<String, String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AdapterHeader {
+    protocol_version: Option<u32>,
+    adapter_version: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct AdapterResponse {
+    protocol_version: u32,
+    adapter_version: String,
+    file: File,
+}
+
 struct Prepared {
     metadata: Metadata,
     path: String,
     setup: Option<Value>,
-    source: String,
+    source_sha256: String,
 }
 
 fn lake(root: &Path) -> Command {
@@ -86,13 +131,13 @@ fn visit(root: &Path, path: &Path, files: &mut BTreeSet<PathBuf>) -> Result<()> 
     if meta.file_type().is_symlink() {
         return Ok(());
     }
-    let absolute = path.canonicalize()?;
+    let absolute = path.canonicalize().map_err(|e| Error::io(path, e))?;
     if !absolute.starts_with(root) {
         return Err(Error::parameter("--paths must stay inside --project-dir"));
     }
     if meta.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
+        for entry in std::fs::read_dir(path).map_err(|e| Error::io(path, e))? {
+            let entry = entry.map_err(|e| Error::io(path, e))?;
             if !entry.file_name().to_string_lossy().starts_with('.') {
                 visit(root, &entry.path(), files)?;
             }
@@ -155,33 +200,39 @@ fn prepare(
             .to_str()
             .ok_or_else(|| Error::parameter("source paths must be UTF-8"))?
             .replace('\\', "/");
-        let source = std::fs::read_to_string(&metadata.path)?;
-        let mut command = lake(root);
-        if metadata.registered {
-            command.args(["-J", "query", &format!("+{}:setup", metadata.module)]);
-        } else {
-            command.arg("setup-file").arg(&metadata.path);
-        }
-        let output = process::run(&mut command, None)?;
-        let setup = if output.status.success() {
-            let mut setup: Value = serde_json::from_slice(&output.stdout)?;
-            if !metadata.registered {
-                setup["options"] = metadata.options.clone();
-                setup["name"] = json!(metadata.module);
-            }
-            Some(setup)
-        } else {
-            eprintln!(
-                "leanwake: cannot prepare {path}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        let bytes = std::fs::read(&metadata.path).map_err(|e| Error::io(&metadata.path, e))?;
+        let source_sha256 = sha256(&bytes);
+        let setup = if std::str::from_utf8(&bytes).is_err() {
+            eprintln!("leanwake: cannot prepare {path}: source is not valid UTF-8");
             None
+        } else {
+            let mut command = lake(root);
+            if metadata.registered {
+                command.args(["-J", "query", &format!("+{}:setup", metadata.module)]);
+            } else {
+                command.arg("setup-file").arg(&metadata.path);
+            }
+            let output = process::run(&mut command, None)?;
+            if output.status.success() {
+                let mut setup: Value = serde_json::from_slice(&output.stdout)?;
+                if !metadata.registered {
+                    setup["options"] = metadata.options.clone();
+                    setup["name"] = json!(metadata.module);
+                }
+                Some(setup)
+            } else {
+                eprintln!(
+                    "leanwake: cannot prepare {path}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                None
+            }
         };
         prepared.push(Prepared {
             metadata,
             path,
             setup,
-            source,
+            source_sha256,
         });
     }
     Ok((prepared, info.environment))
@@ -191,43 +242,89 @@ fn failed_file(file: &Prepared) -> File {
     File {
         path: file.path.clone(),
         module: file.metadata.module.clone(),
-        source_sha256: sha256(&file.source),
+        source_sha256: file.source_sha256.clone(),
         has_errors: true,
         import_elapsed_ns: 0,
         commands: Vec::new(),
     }
 }
 
-fn measure(
-    root: &Path,
-    adapter: &Path,
-    environment: &HashMap<String, String>,
-    file: &Prepared,
-    options: &Record,
-    targets: Option<&Targets>,
-) -> Result<File> {
+fn check_envelope_versions(adapter: &Path, bytes: &[u8]) -> Result<()> {
+    if let Ok(header) = serde_json::from_slice::<AdapterHeader>(bytes) {
+        if let Some(protocol) = header.protocol_version
+            && protocol != PROTOCOL_VERSION
+        {
+            return Err(Error::internal(format!(
+                "adapter protocol mismatch for {}: adapter uses protocol {protocol}, host expects {PROTOCOL_VERSION}",
+                adapter.display()
+            )));
+        }
+        if let Some(version) = header.adapter_version
+            && version != env!("CARGO_PKG_VERSION")
+        {
+            return Err(Error::internal(format!(
+                "adapter version mismatch for {}: adapter is {version}, host is {}",
+                adapter.display(),
+                env!("CARGO_PKG_VERSION")
+            )));
+        }
+    }
+    Ok(())
+}
+
+struct MeasureContext<'a> {
+    root: &'a Path,
+    adapter: &'a Path,
+    environment: &'a HashMap<String, String>,
+    options: &'a Record,
+    targets: Option<&'a Targets>,
+}
+
+fn measure(ctx: &MeasureContext<'_>, response_path: &Path, file: &Prepared) -> Result<File> {
     let Some(setup) = &file.setup else {
         return Ok(failed_file(file));
     };
-    let starts = targets
+    let starts = ctx
+        .targets
         .map(|targets| {
             targets
                 .get(&file.path)
                 .ok_or_else(|| Error::internal(format!("no traced commands for {}", file.path)))
         })
         .transpose()?;
-    let request = json!({"path": file.path, "setup": setup, "arguments": file.metadata.arguments,
-        "detail": options.detail.as_str(), "stepThresholdNs": options.step_threshold_ns,
-        "captureThresholdMs": options.capture_threshold_ms,
-        "traceStarts": starts});
+    let request = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "responsePath": response_path,
+        "path": file.path,
+        "setup": setup,
+        "arguments": file.metadata.arguments,
+        "detail": ctx.options.detail.as_str(),
+        "stepThresholdNs": ctx.options.step_threshold_ns,
+        "captureThresholdMs": ctx.options.capture_threshold_ms,
+        "traceStarts": starts,
+    });
     let mut input = serde_json::to_vec(&request)?;
     input.push(b'\n');
-    let output = process::run(
-        Command::new(adapter).current_dir(root).envs(environment),
+    let output = process::run_redirected(
+        Command::new(ctx.adapter)
+            .current_dir(ctx.root)
+            .envs(ctx.environment),
         Some(&input),
     )?;
+    let response_bytes = std::fs::read(response_path).ok();
+    let _ = std::fs::remove_file(response_path);
+    if let Some(bytes) = &response_bytes {
+        check_envelope_versions(ctx.adapter, bytes)?;
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("unsupported adapter protocol version") {
+            return Err(Error::internal(format!(
+                "adapter protocol mismatch for {}: {}",
+                ctx.adapter.display(),
+                stderr.trim()
+            )));
+        }
         if stderr.is_empty() {
             eprintln!(
                 "leanwake: adapter failed for {}: {}",
@@ -238,14 +335,39 @@ fn measure(
         }
         return Ok(failed_file(file));
     }
-    let measured: File = crate::json_io::read(&output.stdout)
-        .map_err(|e| Error::internal(format!("invalid adapter response for {}: {e}", file.path)))?;
-    if measured.has_errors {
+    if !process::DEBUG.load(Ordering::Relaxed) && !output.stderr.is_empty() {
         eprint!("{}", String::from_utf8_lossy(&output.stderr));
     }
+    let Some(bytes) = response_bytes else {
+        eprintln!("leanwake: missing adapter response for {}", file.path);
+        return Ok(failed_file(file));
+    };
+    let response: AdapterResponse = match crate::json_io::read(&bytes) {
+        Ok(response) => response,
+        Err(e) => {
+            eprintln!("leanwake: invalid adapter response for {}: {e}", file.path);
+            return Ok(failed_file(file));
+        }
+    };
+    if response.protocol_version != PROTOCOL_VERSION {
+        return Err(Error::internal(format!(
+            "adapter protocol mismatch for {}: adapter uses protocol {}, host expects {PROTOCOL_VERSION}",
+            ctx.adapter.display(),
+            response.protocol_version
+        )));
+    }
+    if response.adapter_version != env!("CARGO_PKG_VERSION") {
+        return Err(Error::internal(format!(
+            "adapter version mismatch for {}: adapter is {}, host is {}",
+            ctx.adapter.display(),
+            response.adapter_version,
+            env!("CARGO_PKG_VERSION")
+        )));
+    }
+    let measured = response.file;
     if measured.path != file.path
         || measured.module != file.metadata.module
-        || measured.source_sha256 != sha256(&file.source)
+        || measured.source_sha256 != file.source_sha256
     {
         return Err(Error::target(format!(
             "source changed during measurement: {}",
@@ -258,30 +380,55 @@ fn measure(
 pub type Targets = BTreeMap<String, Vec<(u64, u64)>>;
 
 pub fn record(options: &Record, targets: Option<&Targets>) -> Result<Profile> {
-    let root = options
-        .project_dir
-        .canonicalize()
-        .map_err(|e| Error::parameter(format!("--project-dir: {e}")))?;
-    let toolchain = std::fs::read_to_string(root.join("lean-toolchain"))
-        .map_err(|e| Error::target(format!("lean-toolchain: {e}")))?;
+    let root = options.project_dir.canonicalize().map_err(|e| {
+        Error::parameter(format!(
+            "--project-dir ({}): {e}",
+            options.project_dir.display()
+        ))
+    })?;
+    let toolchain_path = root.join("lean-toolchain");
+    let toolchain = std::fs::read_to_string(&toolchain_path)
+        .map_err(|e| Error::target(format!("{}: {e}", toolchain_path.display())))?;
     if toolchain.trim() != "leanprover/lean4:v4.35.0" {
         return Err(Error::target("project must use leanprover/lean4:v4.35.0"));
     }
-    let adapter = PathBuf::from(
-        std::env::var_os("LEANWAKE_ADAPTER")
-            .ok_or_else(|| Error::internal("LEANWAKE_ADAPTER is required"))?,
-    )
-    .canonicalize()?;
+    let adapter_raw = PathBuf::from(std::env::var_os("LEANWAKE_ADAPTER").ok_or_else(|| {
+        Error::internal(
+            "LEANWAKE_ADAPTER is required; build native helpers with 'make -C native build' and export LEANWAKE_ADAPTER=/path/to/leanwake-adapter, or run via 'nix run'",
+        )
+    })?);
+    let adapter = adapter_raw.canonicalize().map_err(|e| {
+        Error::internal(format!("LEANWAKE_ADAPTER ({}): {e}", adapter_raw.display()))
+    })?;
     let helper = adapter
         .parent()
-        .ok_or_else(|| Error::internal("adapter has no directory"))?
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "LEANWAKE_ADAPTER ({}) has no parent directory",
+                adapter.display()
+            ))
+        })?
         .join("leanwake-project");
+    if !helper.is_file() {
+        return Err(Error::internal(format!(
+            "missing native helper {}: build native helpers with 'make -C native build' so leanwake-project sits next to leanwake-adapter",
+            helper.display()
+        )));
+    }
     let version = String::from_utf8(process::checked(Command::new("lean").arg("--version"))?)
         .map_err(|e| Error::internal(e.to_string()))?;
     if !version.starts_with("Lean (version 4.35.0,") {
         return Err(Error::target(format!("unsupported toolchain: {version}")));
     }
     let (files, environment) = prepare(options, &root, &helper)?;
+    let response_dir = ResponseDir::create()?;
+    let ctx = MeasureContext {
+        root: &root,
+        adapter: &adapter,
+        environment: &environment,
+        options,
+        targets,
+    };
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -292,7 +439,8 @@ pub fn record(options: &Record, targets: Option<&Targets>) -> Result<Profile> {
                     let Some(file) = files.get(index) else {
                         break;
                     };
-                    let result = measure(&root, &adapter, &environment, file, options, targets);
+                    let response_path = response_dir.0.join(format!("response-{index}.json"));
+                    let result = measure(&ctx, &response_path, file);
                     results.lock().unwrap().push((index, result));
                 }
             });
@@ -322,8 +470,12 @@ pub fn record(options: &Record, targets: Option<&Targets>) -> Result<Profile> {
 }
 
 pub fn validate_checkpoint(profile: &Profile, project_dir: &Path) -> Result<()> {
-    let root = project_dir.canonicalize()?;
-    let toolchain = std::fs::read_to_string(root.join("lean-toolchain"))?;
+    let root = project_dir
+        .canonicalize()
+        .map_err(|e| Error::io(project_dir, e))?;
+    let toolchain_path = root.join("lean-toolchain");
+    let toolchain =
+        std::fs::read_to_string(&toolchain_path).map_err(|e| Error::io(&toolchain_path, e))?;
     if toolchain.trim() != "leanprover/lean4:v4.35.0" {
         return Err(Error::target("project must use leanprover/lean4:v4.35.0"));
     }
@@ -338,13 +490,16 @@ pub fn validate_checkpoint(profile: &Profile, project_dir: &Path) -> Result<()> 
         let path = root.join(&file.path);
         let mut selected = BTreeSet::new();
         visit(&root, &path, &mut selected)?;
-        if selected.len() != 1 || !selected.contains(&path.canonicalize()?) {
+        if selected.len() != 1
+            || !selected.contains(&path.canonicalize().map_err(|e| Error::io(&path, e))?)
+        {
             return Err(Error::target(format!(
                 "--profile: invalid source path {}",
                 file.path
             )));
         }
-        if sha256(&std::fs::read_to_string(path)?) != file.source_sha256 {
+        let bytes = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
+        if sha256(&bytes) != file.source_sha256 {
             return Err(Error::target(format!(
                 "source changed since recording: {}",
                 file.path
@@ -354,8 +509,8 @@ pub fn validate_checkpoint(profile: &Profile, project_dir: &Path) -> Result<()> 
     Ok(())
 }
 
-fn sha256(source: &str) -> String {
-    Sha256::digest(source.as_bytes())
+fn sha256(source: &[u8]) -> String {
+    Sha256::digest(source)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()

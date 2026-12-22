@@ -35,6 +35,9 @@ unsafe def main (args : List String) : IO UInt32 := do
   for name in #["LEAN_PATH", "LEAN_SRC_PATH"] do
     let some value ← IO.getEnv name | throw <| IO.userError s!"{name} is required"
     environment := environment.push (name, toJson value)
+  for name in #["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PATH"] do
+    if let some value ← IO.getEnv name then
+      environment := environment.push (name, toJson value)
   IO.println (Json.mkObj [("Files", Json.arr rows),
     ("Environment", Json.mkObj environment.toList)]).compress
   return 0

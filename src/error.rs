@@ -27,6 +27,10 @@ impl Error {
             message: message.into(),
         }
     }
+
+    pub fn io(path: &std::path::Path, error: std::io::Error) -> Self {
+        Self::internal(format!("{}: {error}", path.display()))
+    }
 }
 
 impl fmt::Display for Error {

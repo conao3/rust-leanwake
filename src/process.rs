@@ -24,16 +24,31 @@ impl Drop for ChildGuard {
 }
 
 pub fn run(command: &mut Command, input: Option<&[u8]>) -> Result<Output> {
+    run_inner(command, input, false)
+}
+
+pub fn run_redirected(command: &mut Command, input: Option<&[u8]>) -> Result<Output> {
+    run_inner(command, input, true)
+}
+
+fn run_inner(command: &mut Command, input: Option<&[u8]>, redirect_stdout: bool) -> Result<Output> {
     if DEBUG.load(Ordering::Relaxed) {
         eprintln!("leanwake: {command:?}");
     }
-    let helper = std::env::current_exe()?
+    let exe = std::env::current_exe()
+        .map_err(|e| Error::internal(format!("cannot resolve current executable: {e}")))?;
+    let helper = exe
         .parent()
-        .ok_or_else(|| Error::internal("host has no executable directory"))?
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "executable {} has no parent directory",
+                exe.display()
+            ))
+        })?
         .join("leanwake-supervisor");
     let (control, lifetime) = UnixStream::pair()?;
     let fd = control.as_raw_fd();
-    let mut supervised = Command::new(helper);
+    let mut supervised = Command::new(&helper);
     supervised
         .arg("--control-fd")
         .arg(fd.to_string())
@@ -55,6 +70,9 @@ pub fn run(command: &mut Command, input: Option<&[u8]>) -> Result<Output> {
             if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
+            if redirect_stdout && libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
@@ -63,7 +81,13 @@ pub fn run(command: &mut Command, input: Option<&[u8]>) -> Result<Output> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?,
+            .spawn()
+            .map_err(|e| {
+                Error::internal(format!(
+                    "cannot start supervisor {} (leanwake-supervisor must sit next to leanwake): {e}",
+                    helper.display()
+                ))
+            })?,
         Some(lifetime),
     );
     drop(control);

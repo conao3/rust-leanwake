@@ -4,6 +4,8 @@ import Sha256
 open Lean Elab Frontend
 
 structure Request where
+  protocolVersion : Nat
+  responsePath : Option String := none
   path : String
   setup : ModuleSetup
   arguments : Array String
@@ -204,7 +206,8 @@ def measureCommands (path input : String) (steps : Bool) (threshold : Nat) (capt
       IO.eprintln s!"{path}:{position}: unfinished elaboration task; synchronous measurement cannot be guaranteed"
     let hasErrors := diagnostics.hasErrors || unfinished
     failed := failed || hasErrors
-    for message in diagnostics.toList do IO.eprintln (← message.toString)
+    if hasErrors then
+      for message in diagnostics.toList do IO.eprintln (← message.toString)
     if cmd.isOfKind ``Parser.Command.eoi then break
     let some start := cmd.getPos? | throw <| IO.userError "command has no start position"
     let some stop := cmd.getTailPos? | throw <| IO.userError "command has no end position"
@@ -287,11 +290,35 @@ unsafe def profile (req : Request) : IO Json := do
     ("SourceSha256", toJson (Leanwake.sha256 input)), ("HasErrors", toJson failed),
     ("ImportElapsedNs", toJson (stop - start)), ("Commands", toJson commands)]
 
+def protocolVersion : Nat := 1
+
+def adapterVersion : String :=
+  ((include_str "lakefile.toml").splitOn "\n" |>.findSome? fun line =>
+    let parts := line.splitOn "\""
+    if line.startsWith "version" && parts.length >= 2 then parts[1]? else none).getD "unknown"
+
+def writeResponse (responsePath : Option String) (stdout : IO.FS.Stream) (payload : Json) :
+    IO Unit := do
+  let text := payload.compress ++ "\n"
+  match responsePath with
+  | some path => IO.FS.writeFile path text
+  | none =>
+    stdout.putStr text
+    stdout.flush
+
 unsafe def main : IO UInt32 := do
   let stdout ← IO.getStdout
   let line ← (← IO.getStdin).getLine
   let req ← IO.ofExcept (Json.parse line >>= fromJson? (α := Request))
+  if req.protocolVersion != protocolVersion then
+    writeResponse req.responsePath stdout <| Json.mkObj [
+      ("ProtocolVersion", toJson protocolVersion),
+      ("AdapterVersion", toJson adapterVersion)]
+    throw <| IO.userError
+      s!"unsupported adapter protocol version {req.protocolVersion}; expected {protocolVersion}"
   let result ← IO.withStdout (← IO.getStderr) (profile req)
-  stdout.putStrLn result.compress
-  stdout.flush
+  writeResponse req.responsePath stdout <| Json.mkObj [
+    ("ProtocolVersion", toJson protocolVersion),
+    ("AdapterVersion", toJson adapterVersion),
+    ("File", result)]
   IO.Process.exit 0
