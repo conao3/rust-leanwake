@@ -2587,10 +2587,17 @@ fn adapter_version_and_protocol_mismatches_fail_while_malformed_responses_mark_f
     )
     .unwrap();
     let mock_adapter = helper_dir.join("leanwake-adapter");
+    let python = Command::new("sh")
+        .args(["-c", "command -v python3"])
+        .output()
+        .unwrap();
+    assert_code(&python, 0);
+    let python = String::from_utf8(python.stdout).unwrap();
+    let python = python.trim().to_string();
     let write_mock = |body: &str| {
         std::fs::write(
             &mock_adapter,
-            format!("#!/usr/bin/env python3\nimport json, os, subprocess, sys\n{body}\n"),
+            format!("#!{python}\nimport json, os, subprocess, sys\n{body}\n"),
         )
         .unwrap();
         std::fs::set_permissions(&mock_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2663,6 +2670,7 @@ fn adapter_version_and_protocol_mismatches_fail_while_malformed_responses_mark_f
                 "options": {}
             },
             "arguments": [],
+            "weakArguments": [],
             "detail": "none",
             "stepThresholdNs": 100000,
             "captureThresholdMs": 0,
@@ -3163,10 +3171,17 @@ fn worker_aborts_unstarted_files_when_source_changes_during_measurement() {
     .unwrap();
     let invocations = root.join("invocations.log");
     let mock_adapter = helper_dir.join("leanwake-adapter");
+    let python = Command::new("sh")
+        .args(["-c", "command -v python3"])
+        .output()
+        .unwrap();
+    assert_code(&python, 0);
+    let python = String::from_utf8(python.stdout).unwrap();
     std::fs::write(
         &mock_adapter,
         format!(
-            "#!/usr/bin/env python3\nimport json, subprocess, sys\nline = sys.stdin.readline()\nreq = json.loads(line)\nwith open(r'{}', 'a') as log:\n    log.write(req['path'] + '\\n')\nwith open(req['path'], 'a') as src:\n    src.write('\\n-- mutated during measurement\\n')\nsys.exit(subprocess.run([r'{}'], input=line, text=True).returncode)\n",
+            "#!{}\nimport json, subprocess, sys\nline = sys.stdin.readline()\nreq = json.loads(line)\nwith open(r'{}', 'a') as log:\n    log.write(req['path'] + '\\n')\nwith open(req['path'], 'a') as src:\n    src.write('\\n-- mutated during measurement\\n')\nsys.exit(subprocess.run([r'{}'], input=line, text=True).returncode)\n",
+            python.trim(),
             invocations.display(),
             real_adapter.display()
         ),

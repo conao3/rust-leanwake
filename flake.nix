@@ -88,7 +88,10 @@
             };
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.makeWrapper ];
-            nativeCheckInputs = [ lean ];
+            nativeCheckInputs = [
+              lean
+              pkgs.python3
+            ];
             LEANFRAN_OFFLINE = "1";
             LEANWAKE_ADAPTER = "${adapter}/bin/leanwake-adapter";
             checkPhase = ''
