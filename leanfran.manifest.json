@@ -1,0 +1,20 @@
+{
+  "format": "leanfran-manifest",
+  "version": 1,
+  "languages": {
+    "rust": {
+      "compiler": "8/4.35.0",
+      "require": [],
+      "inputs": "",
+      "blocks": [
+        {
+          "name": "leanwake::rules::core",
+          "source": "src/rules.rs",
+          "hash": "1feb7fa6ee41da533d89df8b6a497b25709780a74ea477d5cfeb64bfeb401d31",
+          "files": [".leanfran/rust/cache/1feb7fa6ee41da533d89df8b6a497b25709780a74ea477d5cfeb64bfeb401d31.rs"]
+        }
+      ],
+      "files": []
+    }
+  }
+}

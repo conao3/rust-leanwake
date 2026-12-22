@@ -109,15 +109,23 @@ pub fn run(options: Compare, output: Output) -> Result<u8> {
     }
     let (base, base_ranges) = validate(base, "base")?;
     let (head, head_ranges) = validate(head, "head")?;
-    let mut files: BTreeMap<String, (Vec<Entry>, Vec<Entry>)> = BTreeMap::new();
+    let mut groups = BTreeMap::<_, (Vec<Entry>, Vec<Entry>)>::new();
     for entry in base {
-        files.entry(entry.path.clone()).or_default().0.push(entry);
+        groups
+            .entry((entry.path.clone(), entry.key.clone()))
+            .or_default()
+            .0
+            .push(entry);
     }
     for entry in head {
-        files.entry(entry.path.clone()).or_default().1.push(entry);
+        groups
+            .entry((entry.path.clone(), entry.key.clone()))
+            .or_default()
+            .1
+            .push(entry);
     }
     let rows = core::match_files(
-        files.into_values().collect(),
+        groups.into_values().collect(),
         options.absolute_threshold_heartbeats.into(),
         options.relative_threshold_percent.into(),
     );

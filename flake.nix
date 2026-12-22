@@ -2,7 +2,7 @@
   description = "Leanwake: find the slowest proofs in Lake projects";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    leanfran.url = "github:conao3/lean-leanfran/420a7dce66dda3cbfd03b884d453cb8de63a0fc6";
+    leanfran.url = "github:conao3/lean-leanfran";
     leanfran.inputs.nixpkgs.follows = "nixpkgs";
     leankeel = {
       url = "github:conao3/rust-leankeel";
@@ -93,6 +93,7 @@
           devShells.default = pkgs.mkShell {
             packages = [
               inputs.leanfran.packages.${system}.leanfran
+              inputs.leanfran.packages.${system}.cargo-leanfran
               inputs.leankeel.packages.${system}.default
               pkgs.cargo
               pkgs.rustc

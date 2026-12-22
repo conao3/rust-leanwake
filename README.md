@@ -250,7 +250,7 @@ Defaults are **1,000 heartbeats and 1%**. Improvement uses the same rule with ba
 
 JSON output contains `Summary`, `Thresholds` and `Commands`. Unchanged rows are omitted; regressions come first, sorted by descending heartbeat increase. Missing counts are null, with zero used for their delta. The displayed range comes from head, or base for removals. Differing toolchains or conditions, unsupported schema versions, errored profiles and duplicate `(Path, Key)` identities are rejected before comparison results are emitted. Detail steps comparisons use command totals, not sums of trace nodes.
 
-Matching groups commands by path before calling the Lean rules. Its worst-case work is the sum of each file's squared command count, rather than the square of the entire profile's count. Aggregation uses a tail-recursive fold. In a synthetic release-build benchmark with reversed file and command orders, 100 files × 500 commands took 0.37 s and 91 MiB peak RSS; 200 files × 500 commands took 0.72 s and 178 MiB. These are observations on one machine, not runtime guarantees. A single file with very many commands still has quadratic matching cost. The integration suite also compares one file containing 20,000 commands in reverse order on the standard process stack.
+Rust groups commands by `(Path, Key)` before calling the Lean rules. Since duplicate identities are rejected, the recursive matcher receives at most one command per side in each group. Aggregation uses a tail-recursive fold. The integration suite also compares one file containing 20,000 commands in reverse order on the standard process stack.
 
 ## CI for a Lean project
 
@@ -344,7 +344,7 @@ All files had `HasErrors=false`. Small remaining differences are preserved, rath
 
 ## Verified rules
 
-The source is [`src/rules.rs`](src/rules.rs). `leanfran` extracts it into `lean/`, checks proofs and generates the committed Rust in `.leanfran/cache/`. The CLI calls that generated implementation for matching, classification, aggregation and failure.
+The source is [`src/rules.rs`](src/rules.rs). Run `make sync` after editing it. Leanfran creates a local Lake workspace under `.leanfran/rust/workspace/` and checks the proofs. Commit the generated Rust in `.leanfran/rust/cache/`, `.leanfran/.gitignore` and `leanfran.manifest.json`. The CLI calls that generated implementation for matching, classification, aggregation and failure.
 
 | Theorems | Property |
 | --- | --- |
@@ -356,13 +356,13 @@ The source is [`src/rules.rs`](src/rules.rs). `leanfran` extracts it into `lean/
 | `grows_thresholds`, `regression_thresholds`, `improvement_thresholds` | Raising thresholds can't introduce growth, regression or improvement. |
 | `takeMatch_conservation` | Taking a match preserves all head entries. |
 | `matching_base_once`, `matching_head_once` | Every input occurrence appears exactly once in the result. |
-| `matching_files_base_once`, `matching_files_head_once` | File grouping preserves every base and head occurrence exactly once. |
+| `matching_files_base_once`, `matching_files_head_once` | Matching across groups preserves every base and head occurrence exactly once. |
 | `summary_acc_regressed`, `summary_regressed` | The fold's regression total equals the initial count plus the number of regressed rows. |
 | `summary_acc_counts`, `summary_counts` | Improved, unchanged, added and removed counts equal their initial counts plus the numbers of rows with those statuses. |
 | `summary_acc_heartbeats`, `summary_heartbeats` | Base and head totals equal their initial totals plus the heartbeat sums of the respective present entries. |
 | `failure_iff_regression` | Failure holds exactly when a regression exists. |
 
-`make check` builds the extracted Lean with `lake -d lean build --wfail`. Leankeel checks `lean/LeanRustGen` using `leankeel.toml`, which denies `sorry`, custom axioms, dependencies on non-standard axioms, `unsafe` declarations, `@[extern]`, and `@[implemented_by]`. The check also audits the axioms of all 22 theorems, verifies byte-for-byte agreement with the generated Rust, and confirms that deliberately wrong classification and dropped-file implementations fail proof checking. Proofs cover the comparison definitions, while integration tests exercise file selection, native measurement and the host boundary.
+`make check` builds the extracted Lean with `lake -d .leanfran/rust/workspace build LeanRustEmbed --wfail`. Leankeel checks `.leanfran/rust/workspace/LeanRustGen/Embed` using `leankeel.toml`, which denies `sorry`, custom axioms, dependencies on non-standard axioms, `unsafe` declarations, `@[extern]`, and `@[implemented_by]`. The check also audits the axioms of all 22 theorems, verifies byte-for-byte agreement with the generated Rust, and confirms that deliberately wrong classification and dropped-file implementations fail proof checking. Proofs cover the comparison definitions, while integration tests exercise file selection, native measurement and the host boundary.
 
 ## Profile format
 

@@ -6,8 +6,14 @@ build:
 	$(MAKE) -C native build
 	cargo build
 
+.PHONY: sync
+sync:
+	leanfran --lang rust sync
+
 .PHONY: check
-check: build
+check: sync build
+	git diff --exit-code -- .leanfran leanfran.manifest.json
+	test -z "$$(git ls-files --others --exclude-standard -- .leanfran leanfran.manifest.json)"
 	nix fmt -- --ci
 	python3 tools/check-format.py
 	cargo clippy --all-targets -- -D warnings
@@ -17,7 +23,7 @@ check: build
 	python3 tools/check-package.py result/bin/leanwake
 
 .PHONY: audit
-audit:
+audit: sync
 	lake -d audit build --wfail
 
 .PHONY: format

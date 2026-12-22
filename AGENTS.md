@@ -31,9 +31,9 @@ for Cargo and GitHub Actions.
 - `src/hotspots.rs`: the untraced ranking, the traced pass for listed declarations, the tactic breakdown and its output.
 - `src/main.rs`: exit codes, command and file listings, and output formats.
 - `src/steps.rs`: command selection, trace flattening, sorting and step output.
-- `src/compare.rs`: profile validation, grouping by path, metadata lookup, sorting and output.
+- `src/compare.rs`: profile validation, grouping by path and key, metadata lookup, sorting and output.
 - `src/rules.rs`: embedded Lean comparison definitions and proofs.
-- `lean/` and `.leanfran/cache/`: extracted Lean and generated Rust, committed together.
+- `.leanfran/rust/cache/` and `leanfran.manifest.json`: generated Rust and block metadata.
 - `tools/check-rules.py`: source agreement, strict Lean build, leankeel proof hygiene, regeneration, axiom audit and proof mutation.
 - `audit/`: leanassay mutation checks for the generated functions called by Rust.
 - `tools/check-format.py`: tracked-file formatting with isolated Git configuration.
@@ -238,11 +238,10 @@ serializes totals and signed deltas as exact JSON integers.
 `takeMatch` removes the first head entry with the same path and key. `matchEntries`
 consumes the base list, classifies matched entries, marks absent entries removed,
 and marks the remaining head entries added. Duplicate input identities are rejected
-by Rust. Rust groups both inputs by path, including repeated file objects with
-different keys. `matchFiles` applies `matchEntries` to each pair of file lists.
-Matching costs the sum of the per-file squared command counts, so work scales
-with file count at a fixed number of commands per file. A single very large file
-still has quadratic cost. `summarize` folds with an accumulator to avoid stack
+by Rust. Rust groups both inputs by path and key, so each group contains
+at most one entry per side. This bounds recursion in the generated
+`takeMatch` and `matchEntries` functions even for a single large file.
+`matchFiles` applies `matchEntries` to each group. `summarize` folds with an accumulator to avoid stack
 growth proportional to the total number of rows.
 
 The proofs checked in `make check` include:
@@ -274,7 +273,7 @@ The proofs checked in `make check` include:
 - `summary_heartbeats`: base and head totals equal the heartbeat sums of the
   respective present entries, including added and removed rows.
 
-`audit/` is a separate Lake package requiring `lean/` and leanassay at
+`audit/` is a separate Lake package requiring `.leanfran/rust/workspace/` and leanassay at
 `da091b2d76c449ecb2894de1e7f9650c5a2edb0f`. `Audit/Core.lean` audits every generated
 function called by Rust: `matchFiles`, `summarize` and `failed`. Its local
 `Inhabited Summary` instance supplies the all-zero result
@@ -305,15 +304,14 @@ and removed counts, totals and identities without a timing assertion. A separate
 single-file test reverses 20,000 commands and checks exact counts and totals on
 the standard process stack.
 
-Run `nix develop --command cargo build -j 4` after changing embedded Lean to extract
-and generate through `build.rs`. The dev shell sets `LEANFRAN_CLI` to the compiler
-from the pinned leanfran input. Add new `lean/` and `.leanfran/cache/` files before
-invoking Nix again, then run `nix develop --command make check`. That command checks
-that the extracted source matches the embedded block and runs `lake -d lean build --wfail`.
-It runs `leankeel` on `lean/LeanRustGen` with the six deny rules in `leankeel.toml`,
-regenerates Rust and compares it byte for byte with the cache, audits the axioms of
-every theorem, and runs CLI acceptance tests. Commit the
-source and both generated directories, plus the audit manifest and toolchain.
+Run `nix develop --command make sync` after changing embedded Lean.
+Stage the source, `.leanfran/.gitignore`, `.leanfran/rust/cache/` and
+`leanfran.manifest.json` before invoking Nix again. Leave the generated
+`.leanfran/rust/workspace/` untracked. Run `nix develop --command make check`
+to sync again, check generated files against the index, compare the extracted
+source with the embedded block and build LeanRustEmbed with `--wfail`.
+Leankeel checks the extracted modules with the six deny rules in `leankeel.toml`.
+The check also audits the axioms of every theorem and runs CLI acceptance tests.
 `nix build` sets `LEANFRAN_OFFLINE=1` and builds from the committed cache inside the
 network-isolated Nix build. A missing cache is an error.
 
