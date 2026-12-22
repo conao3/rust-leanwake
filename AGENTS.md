@@ -13,8 +13,9 @@ that untracked local files are excluded. Limit local builds and benchmarks to at
 `cargo -j 4` for Rust builds. Tests and CI must not require fixed CPU numbers.
 
 Enable the repository's pre-commit check with `git config core.hooksPath .githooks`.
-The hook runs `nix develop --command make check`. CI runs the same check and
-`nix build` on pushes to master and pull requests. Keep action version tags in
+The hook runs `nix develop --command make check`. CI runs `nix flake check
+--no-build` and `nix develop --command make check` on pushes to master and pull
+requests. Keep action version tags in
 `.github/workflows/ci.yml` and update their commits through `gh actions-lock
 --no-interactive`; verify with `gh actions-lock --verify` and commit the workflow
 and `actions.lock` together. Dependabot groups weekly minor and patch updates
@@ -26,7 +27,7 @@ for Cargo and GitHub Actions.
 - `src/project.rs`: Lake discovery, setup, selection and bounded file workers.
 - `src/process.rs`: child pipes and supervisor lifetime channels.
 - `src/bin/leanwake-supervisor.rs`: process groups, host-death detection and descendant cleanup.
-- `src/model.rs`: the PascalCase schema, version 2, with the version checked before decoding.
+- `src/model.rs`: the PascalCase schema, version 2, with unsupported schema versions rejected as target errors.
 - `src/json_io.rs`: stack-growing JSON decoding and serialization for deep traces.
 - `src/hotspots.rs`: the untraced ranking, the traced pass for listed declarations, the tactic breakdown and its output.
 - `src/main.rs`: exit codes, command and file listings, and output formats.
@@ -53,8 +54,8 @@ Native runtime objects stay inside the adapter process; the boundary uses JSON.
 
 ## Lake 4.35.0 discovery
 
-The pinned nixpkgs revision `e126e9e73c335158ff8279ac14d5f4afec153716`
-provides `Lean (version 4.35.0, Release)`. The flake lock preserves this revision.
+`flake.lock` pins `nixpkgs` to a revision providing `Lean (version 4.35.0, Release)`,
+and `flake.nix` asserts `pkgs.lean4.version == "4.35.0"` during evaluation.
 
 The fixture produced these actual query results (the absolute project prefix
 in the source path is replaced with `<project>`):
@@ -83,10 +84,10 @@ processes then run with at most `--jobs` files in parallel.
 fixture. Its implementation uses `Module.serverOptions`, however, whereas
 `:setup` uses the build's `Module.leanOptions`. Use `:setup` for registered
 modules. `native/Project.lean` loads the workspace with Lake's own loader and
-reads `Module.weakLeanArgs ++ Module.leanArgs`. In the option fixture it returns:
+reads `Module.weakLeanArgs` and `Module.leanArgs` separately. In the option fixture it returns:
 
 ```json
-{"Arguments":["-DmaxRecDepth=1234","-Dlinter.unusedVariables=false"],"Options":{"autoImplicit":false}}
+{"Arguments":["-DmaxRecDepth=1234","-Dlinter.unusedVariables=false"],"Options":{"autoImplicit":false},"WeakArguments":[]}
 ```
 
 The adapter parses `-D` arguments and merges setup options with the same
@@ -95,7 +96,7 @@ precedence as Lean's frontend. After imports initialize option declarations,
 String options, and rejects unknown strong options. Measurement overrides are
 applied last. Other Lean CLI arguments fail explicitly. Dynamic libraries, plugins, package identity,
 module-system mode and pre-resolved import artifacts come from `ModuleSetup`.
-`LEAN_PATH` and `LEAN_SRC_PATH` come from a `lake env` invocation of the helper.
+`LEAN_PATH`, `LEAN_SRC_PATH`, `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH` and `PATH` come from a `lake env` invocation of the helper.
 Explicit files outside Lake targets use `setup-file` for their imports and the
 package's build options and arguments, with their module name derived by Lean.
 

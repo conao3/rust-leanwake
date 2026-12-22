@@ -45,18 +45,20 @@ Install the Rust CLI from crates.io with Cargo.
 cargo install leanwake
 ```
 
-The CLI also needs the native Lean adapter. From a matching
-checkout of this repository with Lean and Lake 4.35.0 on your PATH, run
+The CLI also needs the native Lean helpers (`make -C native build` builds both `leanwake-adapter` and `leanwake-project` into the same directory) and `LEAN_SYSROOT`. From a matching tag checkout of this repository with Lean and Lake 4.35.0 on your `PATH`, run:
 
 ```sh
+git clone --branch v0.2.1 --depth 1 https://github.com/conao3/rust-leanwake.git
+cd rust-leanwake
 make -C native build
+export LEAN_SYSROOT="$(lean --print-prefix)"
 export LEANWAKE_ADAPTER="$PWD/native/.lake/build/bin/leanwake-adapter"
 ```
 
 With [Nix](https://nixos.org/download/) and flakes enabled:
 
 ```sh
-nix run github:conao3/rust-leanwake -- help
+nix run 'github:conao3/rust-leanwake?ref=v0.2.1' -- help
 ```
 
 The package supplies the Rust CLI, process supervisor, native Lean adapter, pinned Lean/Lake toolchain, C compiler and Git. Compiler and Git paths are appended to PATH so caller-provided tools take precedence. To build a local checkout:
@@ -151,7 +153,7 @@ metadata remain available even if tracing fails. With the same official toolchai
 environment, retry only tracing with:
 
 ```sh
-target/debug/leanwake profile list-hotspots \
+leanwake profile list-hotspots \
   --profile file://$HOME/work/mathlib-hotspots/profile.json \
   --project-dir "$HOME/work/mathlib4" --jobs 4 --limit 50 --output json
 ```
@@ -274,8 +276,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           path: head
-      - uses: cachix/install-nix-action@v31.11.5
-      - run: nix build github:conao3/rust-leanwake --out-link leanwake
+      - uses: cachix/install-nix-action@v32.1.1
+      - run: nix build 'github:conao3/rust-leanwake?ref=v0.2.1' --out-link leanwake
       - run: ./leanwake/bin/leanwake profile record-profile --project-dir base --jobs 2 --output-file base.json
       - run: ./leanwake/bin/leanwake profile record-profile --project-dir head --jobs 2 --output-file head.json
       - run: ./leanwake/bin/leanwake profile list-hotspots --profile file://head.json --output table
@@ -376,7 +378,7 @@ The JSON schema is version 2. This is an excerpt from an actual recording, with 
   "SchemaVersion": 2,
   "Tool": {
     "Name": "leanwake",
-    "Version": "0.2.0"
+    "Version": "0.2.1"
   },
   "Toolchain": "Lean (version 4.35.0, Release)",
   "Conditions": {
@@ -437,7 +439,8 @@ With `Detail=steps`, every command additionally has `Steps: [...]`, whose nodes 
 - The breakdown covers time inside tactic nodes, or the self time of trace classes for declarations without tactics. Work outside them, such as the kernel check of a finished tactic proof, appears only as the part of the share that the listed entries don't cover.
 - Trace locations depend on retained syntax. Generated tactic syntax can share its macro call's range, and many internal trace classes have no position.
 - Very detailed recordings can require substantial memory and disk space. The output threshold reduces retained JSON, but all trace capture still runs.
-- Time-based regression gates, graphs, cross-toolchain comparison and Mathlib-scale profiling are outside this release's validated scope.
+- Synchronous elaboration (`Elab.async=false`) in Lean 4.35.0 fails on 40 of the 8,625 files in Mathlib v4.35.0 that Lake builds cleanly in asynchronous mode (reproducible with `lean -DElab.async=false --setup ...`); commands after each failure in those files are missing or marked errored, as recorded in [`results/mathlib-v4.35.0/README.md`](results/mathlib-v4.35.0/README.md).
+- Time-based regression gates, graphs and cross-toolchain comparison are outside this release's validated scope.
 - Linux is exercised in the integration tests. The flake defines an Apple Silicon package, but macOS execution hasn't been validated.
 
 ## Related tools
@@ -464,7 +467,7 @@ nix build
 git config core.hooksPath .githooks
 ```
 
-`make check` builds both components, checks formatting and Clippy, checks the Lean proofs and generated Rust, runs executable integration tests, and builds and tests the installed package. `nix fmt` formats Git-tracked files; stage new source files before checking them. `nix build` builds the packaged CLI and adapters with `LEANFRAN_OFFLINE=1` and runs integration tests inside the Nix sandbox. Installation tests invoke the actual wrapper with an empty PATH to compile a plugin and fetch a local Git dependency, then check that caller-provided compiler and Git commands take precedence. The pre-commit hook and GitHub Actions use `make check`. See [`AGENTS.md`](AGENTS.md) for component responsibilities and regeneration commands.
+`make check` builds both components, verifies version alignment and Mathlib report scripts, checks formatting and Clippy, checks the Lean proofs and generated Rust, runs unit and executable integration tests, and builds and tests the installed package. `nix fmt` formats Git-tracked files; stage new source files before checking them. `nix build` builds the packaged CLI and adapters with `LEANFRAN_OFFLINE=1` and runs integration tests inside the Nix sandbox. Installation tests invoke the actual wrapper with an empty PATH to compile a plugin and fetch a local Git dependency, then check that caller-provided compiler and Git commands take precedence. The pre-commit hook and GitHub Actions use `make check`. See [`AGENTS.md`](AGENTS.md) for component responsibilities and regeneration commands.
 
 ## Release
 
