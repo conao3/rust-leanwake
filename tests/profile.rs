@@ -2320,3 +2320,185 @@ fn hotspots_report_files_with_errors() {
     assert!(listing["FilesWithErrors"].as_u64().unwrap() > 0);
     assert_shares(&listing);
 }
+
+#[test]
+fn comparisons_satisfy_shuffle_invariance_and_swap_symmetry() {
+    let mut state = 0x2026_1223_dead_beef_u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let paths = ["A.lean", "B.lean", "Sub/C.lean", "Sub/D.lean"];
+    let keys = ["k0", "k1", "k2", "k3", "k4", "k5"];
+    let special_hb = [
+        0,
+        1,
+        99,
+        100,
+        101,
+        102,
+        103,
+        1000,
+        1001,
+        50_000,
+        u64::MAX / 2,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let abs_thresholds = [0, 1, 100, 1000, u64::MAX];
+    let rel_thresholds = [0, 1, 2, 50, 99, 100, u64::MAX];
+    let build = |items: &[(usize, usize, u64)], order: &[usize]| -> Value {
+        let mut by_file = vec![Vec::new(); paths.len()];
+        for &(p, k, hb) in items {
+            let line = (k as u64) * 2 + 1;
+            by_file[p].push(json!({
+                "Key": keys[k],
+                "Kind": "declaration",
+                "Names": [keys[k]],
+                "Range": {
+                    "Start": {"Line": line, "Column": 0},
+                    "End": {"Line": line + 1, "Column": 0},
+                },
+                "Heartbeats": hb,
+                "ElapsedNs": 0,
+                "HasErrors": false,
+            }));
+        }
+        let files: Vec<Value> = order
+            .iter()
+            .filter(|&&p| !by_file[p].is_empty())
+            .map(|&p| {
+                json!({
+                    "Path": paths[p],
+                    "Module": "Fixture",
+                    "SourceSha256": "unused",
+                    "HasErrors": false,
+                    "ImportElapsedNs": 0,
+                    "Commands": by_file[p].clone(),
+                })
+            })
+            .collect();
+        json!({
+            "SchemaVersion": 2,
+            "Tool": {"Name": "leanwake", "Version": "0.2.1"},
+            "Toolchain": "Lean (version 4.35.0, Release)",
+            "Conditions": {"Async": false, "Detail": "none"},
+            "Files": files,
+        })
+    };
+    let mut universe = Vec::new();
+    for p in 0..paths.len() {
+        for k in 0..keys.len() {
+            universe.push((p, k));
+        }
+    }
+    for _ in 0..36 {
+        let mut sample_side = || {
+            let mut pool = universe.clone();
+            for i in (1..pool.len()).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                pool.swap(i, j);
+            }
+            let count = (next_u64() as usize) % (pool.len() + 1);
+            pool.into_iter()
+                .take(count)
+                .map(|(p, k)| {
+                    let hb = if next_u64() % 3 != 0 {
+                        special_hb[(next_u64() as usize) % special_hb.len()]
+                    } else {
+                        next_u64() % 500_000
+                    };
+                    (p, k, hb)
+                })
+                .collect::<Vec<_>>()
+        };
+        let base_items = sample_side();
+        let head_items = sample_side();
+        let mut shuffled_base = base_items.clone();
+        let mut shuffled_head = head_items.clone();
+        for list in [&mut shuffled_base, &mut shuffled_head] {
+            for i in (1..list.len()).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                list.swap(i, j);
+            }
+        }
+        let mut file_order_a = vec![0, 1, 2, 3];
+        let mut file_order_b = vec![3, 1, 0, 2];
+        for i in (1..file_order_b.len()).rev() {
+            let j = (next_u64() as usize) % (i + 1);
+            file_order_b.swap(i, j);
+            file_order_a.swap(i, (j + 1) % (i + 1));
+        }
+        let base = build(&base_items, &file_order_a);
+        let head = build(&head_items, &file_order_a);
+        let base_shuf = build(&shuffled_base, &file_order_b);
+        let head_shuf = build(&shuffled_head, &file_order_b);
+        let abs = abs_thresholds[(next_u64() as usize) % abs_thresholds.len()].to_string();
+        let rel = rel_thresholds[(next_u64() as usize) % rel_thresholds.len()].to_string();
+        let opts = [
+            "--absolute-threshold-heartbeats",
+            &abs,
+            "--relative-threshold-percent",
+            &rel,
+        ];
+        let forward_out = compare(&base, &head, &opts);
+        let forward_code = forward_out.status.code().unwrap();
+        assert!(matches!(forward_code, 0 | 254));
+        let forward: Value = serde_json::from_slice(&forward_out.stdout).unwrap();
+        let shuffled = comparison(&base_shuf, &head_shuf, &opts, forward_code);
+        assert_eq!(forward, shuffled);
+
+        let expected_swap_code = if forward["Summary"]["Improved"].as_u64().unwrap() > 0 {
+            254
+        } else {
+            0
+        };
+        let swapped = comparison(&head, &base, &opts, expected_swap_code);
+        assert_eq!(
+            swapped["Summary"]["Regressed"],
+            forward["Summary"]["Improved"]
+        );
+        assert_eq!(
+            swapped["Summary"]["Improved"],
+            forward["Summary"]["Regressed"]
+        );
+        assert_eq!(
+            swapped["Summary"]["Unchanged"],
+            forward["Summary"]["Unchanged"]
+        );
+        assert_eq!(swapped["Summary"]["Added"], forward["Summary"]["Removed"]);
+        assert_eq!(swapped["Summary"]["Removed"], forward["Summary"]["Added"]);
+        assert_eq!(
+            swapped["Summary"]["BaseHeartbeats"],
+            forward["Summary"]["HeadHeartbeats"]
+        );
+        assert_eq!(
+            swapped["Summary"]["HeadHeartbeats"],
+            forward["Summary"]["BaseHeartbeats"]
+        );
+        let fwd_cmds = forward["Commands"].as_array().unwrap();
+        let swp_cmds = swapped["Commands"].as_array().unwrap();
+        assert_eq!(fwd_cmds.len(), swp_cmds.len());
+        for row in fwd_cmds {
+            let partner = swp_cmds
+                .iter()
+                .find(|c| c["Path"] == row["Path"] && c["Key"] == row["Key"])
+                .unwrap();
+            let expected_status = match row["Status"].as_str().unwrap() {
+                "regressed" => "improved",
+                "improved" => "regressed",
+                "added" => "removed",
+                "removed" => "added",
+                other => panic!("unexpected status {other}"),
+            };
+            assert_eq!(partner["Status"], expected_status);
+            assert_eq!(partner["BaseHeartbeats"], row["HeadHeartbeats"]);
+            assert_eq!(partner["HeadHeartbeats"], row["BaseHeartbeats"]);
+            let fwd_delta: i128 = row["DeltaHeartbeats"].to_string().parse().unwrap();
+            let swp_delta: i128 = partner["DeltaHeartbeats"].to_string().parse().unwrap();
+            assert_eq!(swp_delta, -fwd_delta);
+        }
+    }
+}

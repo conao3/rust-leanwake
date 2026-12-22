@@ -21,6 +21,10 @@ leanfran::lean! {
       | .added => .removed
       | .removed => .added
 
+    theorem grows_iff (b h a r : Nat) :
+        grows b h a r = true ↔ a < h - b ∧ b * r < (h - b) * 100 := by
+      simp [grows]
+
     theorem grows_lt {b h a r : Nat} (hyp : grows b h a r = true) : b < h := by
       simp only [grows, decide_eq_true_eq] at hyp
       omega
@@ -91,6 +95,10 @@ leanfran::lean! {
 
     def sameKey (a b : Entry) : Bool := a.path == b.path && a.key == b.key
 
+    theorem sameKey_iff (a b : Entry) :
+        sameKey a b = true ↔ a.path = b.path ∧ a.key = b.key := by
+      simp [sameKey]
+
     def takeMatch (base : Entry) : List Entry → Option Entry × List Entry
       | [] => (none, [])
       | h :: hs =>
@@ -114,6 +122,42 @@ leanfran::lean! {
       | b :: bs, hs, a, r =>
         let (found, rest) := takeMatch b hs
         matchRow b found a r :: matchEntries bs rest a r
+
+    theorem takeMatch_some {b h : Entry} {hs : List Entry}
+        (hyp : (takeMatch b hs).1 = some h) : sameKey b h = true := by
+      induction hs with
+      | nil => simp [takeMatch] at hyp
+      | cons x xs ih =>
+        simp only [takeMatch] at hyp
+        split at hyp
+        case isTrue eq =>
+          cases hyp
+          exact eq
+        case isFalse _ =>
+          cases result : takeMatch b xs with
+          | mk found rest =>
+            exact ih (by simpa [result] using hyp)
+
+    theorem takeMatch_none {b : Entry} {hs : List Entry}
+        (hyp : (takeMatch b hs).1 = none) : ∀ h ∈ hs, sameKey b h = false := by
+      induction hs with
+      | nil =>
+        intro _ mem
+        cases mem
+      | cons x xs ih =>
+        simp only [takeMatch] at hyp
+        split at hyp
+        case isTrue _ => simp at hyp
+        case isFalse neq =>
+          cases result : takeMatch b xs with
+          | mk found rest =>
+            intro h mem
+            cases List.mem_cons.mp mem with
+            | inl eq =>
+              subst eq
+              exact Bool.eq_false_iff.mpr neq
+            | inr tail =>
+              exact ih (by simpa [result] using hyp) h tail
 
     theorem takeMatch_conservation (b : Entry) (hs : List Entry) :
         ((takeMatch b hs).1.toList ++ (takeMatch b hs).2).Perm hs := by
@@ -149,6 +193,37 @@ leanfran::lean! {
           | none => exact (ih rest).trans conservation
           | some h => exact ((ih rest).cons h).trans conservation
 
+    theorem matchEntries_row_sound (bs hs : List Entry) (a r : Nat) :
+        ∀ row ∈ matchEntries bs hs a r,
+          match row with
+          | ⟨none, none, _⟩ => False
+          | ⟨some b, some h, s⟩ =>
+            sameKey b h = true ∧ s = classify b.heartbeats h.heartbeats a r
+          | ⟨some _, none, s⟩ => s = .removed
+          | ⟨none, some _, s⟩ => s = .added := by
+      induction bs generalizing hs with
+      | nil =>
+        intro row mem
+        simp only [matchEntries, List.mem_map] at mem
+        rcases mem with ⟨h, _, rfl⟩
+        rfl
+      | cons b bs ih =>
+        intro row mem
+        simp only [matchEntries, List.mem_cons] at mem
+        cases result : takeMatch b hs with
+        | mk found rest =>
+          rw [result] at mem
+          cases mem with
+          | inl eq =>
+            subst eq
+            cases found with
+            | none => rfl
+            | some h =>
+              have eq_some : (takeMatch b hs).1 = some h := by simp [result]
+              exact ⟨takeMatch_some eq_some, rfl⟩
+          | inr tail =>
+            exact ih rest row tail
+
     def matchFiles (files : List (List Entry × List Entry)) (a r : Nat) : List Row :=
       files.flatMap (fun (bs, hs) => matchEntries bs hs a r)
 
@@ -167,6 +242,19 @@ leanfran::lean! {
       | cons file files ih =>
         simpa only [matchFiles, List.flatMap_cons, List.filterMap_append] using
           (matching_head_once file.1 file.2 a r).append ih
+
+    theorem matchFiles_row_sound (files : List (List Entry × List Entry)) (a r : Nat) :
+        ∀ row ∈ matchFiles files a r,
+          match row with
+          | ⟨none, none, _⟩ => False
+          | ⟨some b, some h, s⟩ =>
+            sameKey b h = true ∧ s = classify b.heartbeats h.heartbeats a r
+          | ⟨some _, none, s⟩ => s = .removed
+          | ⟨none, some _, s⟩ => s = .added := by
+      intro row mem
+      simp only [matchFiles, List.mem_flatMap] at mem
+      rcases mem with ⟨⟨bs, hs⟩, _, row_mem⟩
+      exact matchEntries_row_sound bs hs a r row row_mem
 
     structure Summary where
       regressed : Nat := 0

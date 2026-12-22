@@ -34,7 +34,7 @@ The name pairs `Lean` with `wake`, the trail left behind by a ship (and 1 letter
 - `profile list-hotspots` ranks the slowest declarations and names the tactic and source range that use their time, such as `decide 6:4-6:18 x1 98.3%`.
 - Ranking and times come from an untraced pass, so tracing overhead doesn't reorder the list. The second pass traces only the files that contain listed declarations.
 - `profile compare-profiles` matches commands by `(Path, Key)` and exits with 254 when a command grows by more than 1,000 heartbeats and 1% (the defaults), so a CI step fails on the regression.
-- 22 theorems in Lean cover matching, classification, aggregation and failure, and the CLI calls the Rust generated from them.
+- 28 theorems in Lean cover matching, classification, aggregation and failure, and the CLI calls the Rust generated from them.
 - Recordings carry their toolchain and measurement conditions, and leanwake rejects comparisons between recordings made under different conditions.
 
 ## Installation
@@ -348,21 +348,24 @@ The source is [`src/rules.rs`](src/rules.rs). Run `make sync` after editing it. 
 
 | Theorems | Property |
 | --- | --- |
+| `grows_iff` | Growth holds iff head exceeds base by more than both absolute and relative thresholds. |
 | `grows_lt`, `grows_asymmetric` | Growth implies an increase and can't hold in both directions. |
 | `classify_regressed`, `classify_improved` | Classification agrees with the growth predicate. |
 | `equal_unchanged` | Equal counts are unchanged. |
 | `swap_classification` | Swapping inputs swaps regression and improvement. |
 | `regression_monotone` | Increasing head preserves regression. |
 | `grows_thresholds`, `regression_thresholds`, `improvement_thresholds` | Raising thresholds can't introduce growth, regression or improvement. |
-| `takeMatch_conservation` | Taking a match preserves all head entries. |
+| `sameKey_iff` | Key matching holds iff both path and key agree. |
+| `takeMatch_some`, `takeMatch_none`, `takeMatch_conservation` | Taking a match returns a matching entry when one exists, leaves only non-matching entries otherwise, and preserves all head entries. |
 | `matching_base_once`, `matching_head_once` | Every input occurrence appears exactly once in the result. |
+| `matchEntries_row_sound`, `matchFiles_row_sound` | Every emitted row is non-empty, pairs only matching keys classified by `classify`, and marks unmatched sides `removed` or `added`. |
 | `matching_files_base_once`, `matching_files_head_once` | Matching across groups preserves every base and head occurrence exactly once. |
 | `summary_acc_regressed`, `summary_regressed` | The fold's regression total equals the initial count plus the number of regressed rows. |
 | `summary_acc_counts`, `summary_counts` | Improved, unchanged, added and removed counts equal their initial counts plus the numbers of rows with those statuses. |
 | `summary_acc_heartbeats`, `summary_heartbeats` | Base and head totals equal their initial totals plus the heartbeat sums of the respective present entries. |
 | `failure_iff_regression` | Failure holds exactly when a regression exists. |
 
-`make check` builds the extracted Lean with `lake -d .leanfran/rust/workspace build LeanRustEmbed --wfail`. Leankeel checks `.leanfran/rust/workspace/LeanRustGen/Embed` using `leankeel.toml`, which denies `sorry`, custom axioms, dependencies on non-standard axioms, `unsafe` declarations, `@[extern]`, and `@[implemented_by]`. The check also audits the axioms of all 22 theorems, verifies byte-for-byte agreement with the generated Rust, and confirms that deliberately wrong classification and dropped-file implementations fail proof checking. Proofs cover the comparison definitions, while integration tests exercise file selection, native measurement and the host boundary.
+`make check` builds the extracted Lean with `lake -d .leanfran/rust/workspace build LeanRustEmbed --wfail`. Leankeel checks `.leanfran/rust/workspace/LeanRustGen/Embed` using `leankeel.toml`, which denies `sorry`, custom axioms, dependencies on non-standard axioms, `unsafe` declarations, `@[extern]`, and `@[implemented_by]`. The check also audits the axioms of all 28 theorems, verifies byte-for-byte agreement with the generated Rust, checks that five deliberately broken implementations compile without theorems and fail proof checking, and runs 120 differential cases between Lean and the CLI. Proofs cover the comparison definitions, while integration tests exercise file selection, native measurement and the host boundary.
 
 ## Profile format
 
@@ -451,8 +454,8 @@ lean-source-profiler and leanprof also measure declaration and tactic time. lean
 
 `nix develop --command make audit` runs leanassay at
 `da091b2d76c449ecb2894de1e7f9650c5a2edb0f` on the generated comparison functions.
-The audit kills all 10 mutants across three functions, with zero holes and zero
-timeouts. The strict Lake build fails on holes and warnings. Run it after
+The audit checks 94 mutants across 10 functions (79 killed, 5 equivalent, 10 stillborn),
+with zero holes and zero timeouts. The strict Lake build fails on holes and warnings. Run it after
 changing those functions or their theorems.
 
 ```sh

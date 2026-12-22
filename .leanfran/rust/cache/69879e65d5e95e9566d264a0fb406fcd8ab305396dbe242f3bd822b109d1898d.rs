@@ -204,12 +204,12 @@ pub(crate) unsafe fn l_core_addRow(mut x_1: Obj, mut x_2: Obj) -> Obj {
                         rt::lean_ctor_set(x_11, 5, x_24);
                         __frame.transfer(x_22);
                         rt::lean_ctor_set(x_11, 4, x_22);
-                        __frame.transfer(x_17);
-                        rt::lean_ctor_set(x_11, 3, x_17);
-                        __frame.transfer(x_19);
-                        rt::lean_ctor_set(x_11, 2, x_19);
                         __frame.transfer(x_20);
-                        rt::lean_ctor_set(x_11, 1, x_20);
+                        rt::lean_ctor_set(x_11, 3, x_20);
+                        __frame.transfer(x_17);
+                        rt::lean_ctor_set(x_11, 2, x_17);
+                        __frame.transfer(x_19);
+                        rt::lean_ctor_set(x_11, 1, x_19);
                         __frame.transfer(x_18);
                         rt::lean_ctor_set(x_11, 0, x_18);
                         {
@@ -221,18 +221,18 @@ pub(crate) unsafe fn l_core_addRow(mut x_1: Obj, mut x_2: Obj) -> Obj {
                     }
                     1 => {
                         __frame.transfer(x_18);
-                        __frame.transfer(x_20);
                         __frame.transfer(x_19);
                         __frame.transfer(x_17);
+                        __frame.transfer(x_20);
                         __frame.transfer(x_22);
                         __frame.transfer(x_24);
                         __frame.transfer(x_26);
                         x_29 =
                             rt::lean_alloc_ctor(0, 7, 0 * core::mem::size_of::<usize>() as u32 + 0);
                         rt::lean_ctor_set(x_29, 0, x_18);
-                        rt::lean_ctor_set(x_29, 1, x_20);
-                        rt::lean_ctor_set(x_29, 2, x_19);
-                        rt::lean_ctor_set(x_29, 3, x_17);
+                        rt::lean_ctor_set(x_29, 1, x_19);
+                        rt::lean_ctor_set(x_29, 2, x_17);
+                        rt::lean_ctor_set(x_29, 3, x_20);
                         rt::lean_ctor_set(x_29, 4, x_22);
                         rt::lean_ctor_set(x_29, 5, x_24);
                         rt::lean_ctor_set(x_29, 6, x_26);
@@ -271,10 +271,10 @@ pub(crate) unsafe fn l_core_addRow(mut x_1: Obj, mut x_2: Obj) -> Obj {
                         x_39 = rt::lean_unsigned_to_nat(0u32);
                         __frame.own(x_39, 1);
                         {
-                            let t_0 = x_35;
-                            let t_1 = x_31;
+                            let t_0 = x_31;
+                            let t_1 = x_32;
                             let t_2 = x_33;
-                            let t_3 = x_32;
+                            let t_3 = x_35;
                             let t_4 = x_39;
                             x_17 = t_0;
                             x_18 = t_1;
@@ -289,10 +289,10 @@ pub(crate) unsafe fn l_core_addRow(mut x_1: Obj, mut x_2: Obj) -> Obj {
                         x_40 = rt::lean_unsigned_to_nat(1u32);
                         __frame.own(x_40, 1);
                         {
-                            let t_0 = x_35;
-                            let t_1 = x_31;
+                            let t_0 = x_31;
+                            let t_1 = x_32;
                             let t_2 = x_33;
-                            let t_3 = x_32;
+                            let t_3 = x_35;
                             let t_4 = x_40;
                             x_17 = t_0;
                             x_18 = t_1;
@@ -326,9 +326,9 @@ pub(crate) unsafe fn l_core_addRow(mut x_1: Obj, mut x_2: Obj) -> Obj {
                         x_49 = rt::lean_unsigned_to_nat(0u32);
                         __frame.own(x_49, 1);
                         {
-                            let t_0 = x_42;
-                            let t_1 = x_43;
-                            let t_2 = x_45;
+                            let t_0 = x_45;
+                            let t_1 = x_42;
+                            let t_2 = x_43;
                             let t_3 = x_49;
                             x_31 = t_0;
                             x_32 = t_1;
@@ -342,9 +342,9 @@ pub(crate) unsafe fn l_core_addRow(mut x_1: Obj, mut x_2: Obj) -> Obj {
                         x_50 = rt::lean_unsigned_to_nat(1u32);
                         __frame.own(x_50, 1);
                         {
-                            let t_0 = x_42;
-                            let t_1 = x_43;
-                            let t_2 = x_45;
+                            let t_0 = x_45;
+                            let t_1 = x_42;
+                            let t_2 = x_43;
                             let t_3 = x_50;
                             x_31 = t_0;
                             x_32 = t_1;

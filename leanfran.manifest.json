@@ -10,8 +10,8 @@
         {
           "name": "leanwake::rules::core",
           "source": "src/rules.rs",
-          "hash": "1feb7fa6ee41da533d89df8b6a497b25709780a74ea477d5cfeb64bfeb401d31",
-          "files": [".leanfran/rust/cache/1feb7fa6ee41da533d89df8b6a497b25709780a74ea477d5cfeb64bfeb401d31.rs"]
+          "hash": "69879e65d5e95e9566d264a0fb406fcd8ab305396dbe242f3bd822b109d1898d",
+          "files": [".leanfran/rust/cache/69879e65d5e95e9566d264a0fb406fcd8ab305396dbe242f3bd822b109d1898d.rs"]
         }
       ],
       "files": []

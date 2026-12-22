@@ -246,6 +246,7 @@ growth proportional to the total number of rows.
 
 The proofs checked in `make check` include:
 
+- `grows_iff`: growth holds iff head exceeds base by more than both absolute and relative thresholds.
 - `grows_lt`: growth requires a strictly larger head heartbeat count.
 - `grows_asymmetric`: growth in one direction excludes growth in the other.
 - `classify_regressed`: regression holds exactly when forward growth exceeds both thresholds.
@@ -256,9 +257,15 @@ The proofs checked in `make check` include:
 - `grows_thresholds`: increasing either threshold can only restrict growth.
 - `regression_thresholds` and `improvement_thresholds`: increasing either threshold
   cannot introduce a regression or improvement.
+- `sameKey_iff`: key equality holds iff both path and key agree.
+- `takeMatch_some` and `takeMatch_none`: taking a match yields an entry with the
+  same key when present and leaves only non-matching entries when absent.
 - `takeMatch_conservation`: the extracted match and remainder preserve every head entry.
 - `matching_base_once`: the base projection of the result equals the input list.
 - `matching_head_once`: the head projection is a permutation of the input list.
+- `matchEntries_row_sound` and `matchFiles_row_sound`: every emitted row has at least
+  one entry, matched rows share the same key and receive `classify`, and unmatched
+  rows receive `removed` or `added`.
 - `matching_files_base_once` and `matching_files_head_once`: the same occurrence
   conservation across the grouped input lists.
 - `summary_acc_regressed`: the fold preserves the initial regression count.
@@ -274,16 +281,18 @@ The proofs checked in `make check` include:
   respective present entries, including added and removed rows.
 
 `audit/` is a separate Lake package requiring `.leanfran/rust/workspace/` and leanassay at
-`da091b2d76c449ecb2894de1e7f9650c5a2edb0f`. `Audit/Core.lean` audits every generated
-function called by Rust: `matchFiles`, `summarize` and `failed`. Its local
-`Inhabited Summary` instance supplies the all-zero result
-for the default-result mutation of `summarize`.
+`da091b2d76c449ecb2894de1e7f9650c5a2edb0f`. `Audit/Core.lean` audits the generated
+entry points (`matchFiles`, `summarize` and `failed`) together with their helper
+functions (`grows`, `classify`, `sameKey`, `takeMatch`, `matchRow`, `matchEntries`
+and `addRow`). Local `Inhabited` instances and a compact `Arbitrary core.Entry`
+generator supply default-result mutations and key collisions.
 
-| Function | Mutants | Killed | Holes | Untested | Equivalent | Timed out | Stillborn |
+| Functions | Mutants | Killed | Holes | Untested | Equivalent | Timed out | Stillborn |
 |---|---:|---:|---:|---:|---:|---:|---:|
+| `grows`, `classify` | 30 | 21 | 0 | 0 | 5 | 0 | 4 |
+| `sameKey`, `takeMatch`, `matchRow`, `matchEntries` | 19 | 14 | 0 | 0 | 0 | 0 | 5 |
 | `matchFiles` | 2 | 2 | 0 | 0 | 0 | 0 | 0 |
-| `summarize` | 1 | 1 | 0 | 0 | 0 | 0 | 0 |
-| `failed` | 7 | 7 | 0 | 0 | 0 | 0 | 0 |
+| `addRow`, `summarize`, `failed` | 43 | 42 | 0 | 0 | 0 | 0 | 1 |
 
 `make audit` (`lake -d audit build --wfail`) runs on the developer's machine after a
 change to a generated function or a theorem. It rejects a missing theorem, zero killed mutations,
@@ -293,12 +302,15 @@ mutates the named function's body; the helper definitions keep their original
 bodies. Equivalent means equal outputs on the sampled inputs, with the default
 sample size bounded by 30. The `matchFiles` audit allows 120 seconds per baseline
 clause or mutant for nested list inputs. The audit complements the kernel-checked proofs and
-the classification and file-conservation mutations below.
+the five logical mutations below.
 
 The helper lemmas are checked with these theorems. The axiom audit permits only
-Lean's standard `propext`, `Classical.choice` and `Quot.sound`. A deliberately
-incorrect unchanged branch and dropping the first file must each fail proof
-checking on every `make check`. The 100,000-command integration test reverses
+Lean's standard `propext`, `Classical.choice` and `Quot.sound`. Five deliberately
+broken definitions (classification, file conservation, key matching, row
+classification and summary accumulation) must each compile when theorems are
+stripped and fail proof checking with theorems on every `make check`, and 120
+fixed-seed differential cases compare Lean execution against `compare-profiles`.
+The 100,000-command integration test reverses
 both file and command order and checks unchanged, regressed, improved, added
 and removed counts, totals and identities without a timing assertion. A separate
 single-file test reverses 20,000 commands and checks exact counts and totals on
