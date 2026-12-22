@@ -97,7 +97,7 @@ fn visit(root: &Path, path: &Path, files: &mut BTreeSet<PathBuf>) -> Result<()> 
                 visit(root, &entry.path(), files)?;
             }
         }
-    } else if path.extension().is_some_and(|x| x == "lean") {
+    } else if meta.is_file() && path.extension().is_some_and(|x| x == "lean") {
         files.insert(absolute);
     }
     Ok(())

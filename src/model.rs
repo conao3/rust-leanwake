@@ -92,17 +92,27 @@ struct Version {
     schema_version: serde_json::Value,
 }
 
+fn format_read_error(input: &str, parameter: &str, error: serde_json::Error) -> Error {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('{') && std::path::Path::new(trimmed).exists() {
+        Error::parameter(format!(
+            "{parameter}: {error}; use file://{trimmed} to read from a file"
+        ))
+    } else {
+        Error::parameter(format!("{parameter}: {error}"))
+    }
+}
+
 pub fn read(input: &str, parameter: &str) -> Result<Profile> {
     let version: Version = crate::json_io::read(input.as_bytes())
-        .map_err(|e| Error::parameter(format!("{parameter}: {e}")))?;
+        .map_err(|e| format_read_error(input, parameter, e))?;
     if version.schema_version != SCHEMA_VERSION {
         return Err(Error::target(format!(
             "{parameter}: unsupported SchemaVersion={}; this leanwake reads SchemaVersion={SCHEMA_VERSION}, so record the profile again",
             version.schema_version
         )));
     }
-    crate::json_io::read(input.as_bytes())
-        .map_err(|e| Error::parameter(format!("{parameter}: {e}")))
+    crate::json_io::read(input.as_bytes()).map_err(|e| format_read_error(input, parameter, e))
 }
 
 pub fn at_least_ms(elapsed_ns: u64, min_ms: u64) -> bool {

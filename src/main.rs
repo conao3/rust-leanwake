@@ -119,13 +119,57 @@ fn run(cli: Cli) -> Result<u8> {
         ),
         ProfileCommand::CompareProfiles(options) => compare::run(options, cli.output),
         ProfileCommand::RecordProfile(options) => {
-            let profile = project::record(&options, None)?;
+            let staged = if let Some(path) = &options.output_file {
+                if path.as_os_str().is_empty() {
+                    return Err(Error::parameter("--output-file must not be empty"));
+                }
+                let parent = path
+                    .parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("profile.json");
+                let temp = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&temp)
+                    .map_err(|e| Error::internal(format!("{}: {e}", path.display())))?;
+                Some((path, temp, file))
+            } else {
+                None
+            };
+            let record_result = project::record(&options, None);
+            let profile = match record_result {
+                Ok(profile) => profile,
+                Err(error) => {
+                    if let Some((_, temp, file)) = staged {
+                        drop(file);
+                        let _ = std::fs::remove_file(temp);
+                    }
+                    return Err(error);
+                }
+            };
             let failed = profile.files.iter().any(|file| file.has_errors);
-            if let Some(path) = &options.output_file {
-                json_io::write(
-                    &profile,
-                    std::io::BufWriter::new(std::fs::File::create(path)?),
-                )?;
+            if let Some((path, temp, file)) = staged {
+                let write_result = (|| -> Result<()> {
+                    let mut writer = std::io::BufWriter::new(file);
+                    json_io::write(&profile, &mut writer)?;
+                    writer.flush()?;
+                    let inner = writer
+                        .into_inner()
+                        .map_err(|e| Error::internal(e.to_string()))?;
+                    inner.sync_all()?;
+                    std::fs::rename(&temp, path)?;
+                    Ok(())
+                })();
+                if let Err(error) = write_result {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(Error::internal(format!("{}: {error}", path.display())));
+                }
             } else if matches!(cli.output, Output::Json) {
                 json_io::write(&profile, std::io::stdout().lock())?;
             } else {

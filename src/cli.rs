@@ -23,6 +23,10 @@ pub fn value(input: &str) -> Result<String, String> {
         if matches!(path, "/dev/stdin" | "/dev/fd/0") {
             read_stdin(path)
         } else {
+            let meta = std::fs::metadata(path).map_err(|error| format!("{path}: {error}"))?;
+            if !meta.is_file() {
+                return Err(format!("{path}: not a regular file"));
+            }
             std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))
         }
     } else {
@@ -30,8 +34,15 @@ pub fn value(input: &str) -> Result<String, String> {
     }
 }
 
+fn identifier(input: &str) -> Result<String, String> {
+    value(input).map(|s| s.trim_end_matches(['\n', '\r']).to_owned())
+}
+
 fn path(input: &str) -> Result<PathBuf, String> {
-    value(input).map(|s| PathBuf::from(s.trim_end_matches(['\n', '\r'])))
+    if input.starts_with("file://") {
+        return Err("filesystem path options do not expand file:// URIs".into());
+    }
+    Ok(PathBuf::from(input))
 }
 
 fn natural(input: &str) -> Result<u64, String> {
@@ -90,11 +101,21 @@ pub enum Output {
     about = "Find the slowest proofs in Lean 4.35.0 Lake projects"
 )]
 pub struct Cli {
-    #[arg(long, global = true, default_value = "json", value_parser = output)]
+    #[arg(long, global = true, default_value = "json", value_name = "json|text|table", value_parser = output, help = "Output format")]
     pub output: Output,
-    #[arg(long, global = true, overrides_with = "no_debug")]
+    #[arg(
+        long,
+        global = true,
+        overrides_with = "no_debug",
+        help = "Print subprocess commands and stderr"
+    )]
     pub debug: bool,
-    #[arg(long, global = true, overrides_with = "debug")]
+    #[arg(
+        long,
+        global = true,
+        overrides_with = "debug",
+        help = "Suppress debug subprocess logging"
+    )]
     pub no_debug: bool,
     #[command(subcommand)]
     pub command: Command,
@@ -117,22 +138,22 @@ pub enum ProfileCommand {
     RecordProfile(Record),
     #[command(about = "List commands in descending elapsed time order")]
     ListCommands {
-        #[arg(long, value_parser = value)]
+        #[arg(long, value_name = "FILE_OR_JSON", value_parser = value, help = "Recorded profile JSON or file://PATH")]
         profile: String,
-        #[arg(long, value_parser = positive)]
+        #[arg(long, value_name = "N", value_parser = positive, help = "Maximum number of commands to list")]
         limit: Option<usize>,
         #[command(flatten)]
         filters: QueryFilters,
     },
     #[command(about = "List a command's trace nodes in descending elapsed time order")]
     ListSteps {
-        #[arg(long, value_parser = value)]
+        #[arg(long, value_name = "FILE_OR_JSON", value_parser = value, help = "Recorded profile JSON or file://PATH")]
         profile: String,
-        #[arg(long, value_parser = value)]
+        #[arg(long, value_name = "PATH", value_parser = identifier, help = "Relative Lean source path in the profile")]
         path: String,
-        #[arg(long, value_parser = value)]
+        #[arg(long, value_name = "KEY", value_parser = identifier, help = "Command key in the profile")]
         key: String,
-        #[arg(long, value_parser = positive)]
+        #[arg(long, value_name = "N", value_parser = positive, help = "Maximum number of steps to list")]
         limit: Option<usize>,
         #[arg(long, default_value = "0", value_parser = natural, help = "Minimum step elapsed time in whole milliseconds")]
         min_ms: u64,
@@ -141,7 +162,7 @@ pub enum ProfileCommand {
     CompareProfiles(Compare),
     #[command(about = "List totals for each file")]
     ListFiles {
-        #[arg(long, value_parser = value)]
+        #[arg(long, value_name = "FILE_OR_JSON", value_parser = value, help = "Recorded profile JSON or file://PATH")]
         profile: String,
         #[command(flatten)]
         filters: QueryFilters,
@@ -150,7 +171,7 @@ pub enum ProfileCommand {
 
 #[derive(Args, Default)]
 pub struct QueryFilters {
-    #[arg(long, value_parser = value, help = "Exact Lean module name")]
+    #[arg(long, value_name = "MODULE", value_parser = identifier, help = "Exact Lean module name")]
     pub module: Option<String>,
     #[arg(long, default_value = "0", value_parser = natural, help = "Minimum elapsed time in whole milliseconds")]
     pub min_ms: u64,
@@ -160,17 +181,17 @@ pub struct QueryFilters {
 
 #[derive(Args)]
 pub struct Record {
-    #[arg(long, value_parser = path)]
+    #[arg(long, value_name = "DIR", value_parser = path, help = "Lake project root directory")]
     pub project_dir: PathBuf,
-    #[arg(long, num_args = 1.., value_parser = path)]
+    #[arg(long, num_args = 1.., value_name = "PATH", value_parser = path, help = "Relative source files or directories to record")]
     pub paths: Vec<PathBuf>,
-    #[arg(long, value_parser = path)]
+    #[arg(long, value_name = "FILE", value_parser = path, help = "Write JSON profile atomically to FILE")]
     pub output_file: Option<PathBuf>,
-    #[arg(long, default_value = "1", value_parser = positive)]
+    #[arg(long, default_value = "1", value_name = "N", value_parser = positive, help = "Maximum parallel file workers")]
     pub jobs: usize,
-    #[arg(long, default_value = "none", value_parser = detail)]
+    #[arg(long, default_value = "none", value_name = "none|steps", value_parser = detail, help = "Trace detail level")]
     pub detail: Detail,
-    #[arg(long, default_value_t = STEP_THRESHOLD_NS, value_parser = natural)]
+    #[arg(long, default_value_t = STEP_THRESHOLD_NS, value_name = "NS", value_parser = natural, help = "Minimum non-tactic trace node duration to keep in nanoseconds")]
     pub step_threshold_ns: u64,
     #[arg(skip)]
     pub capture_threshold_ms: u64,
@@ -181,29 +202,29 @@ pub const STEP_THRESHOLD_NS: u64 = 100_000;
 #[derive(Args)]
 #[command(group(ArgGroup::new("input").required(true).multiple(true).args(["project_dir", "profile"])))]
 pub struct Hotspots {
-    #[arg(long, value_parser = path)]
+    #[arg(long, value_name = "DIR", value_parser = path, help = "Lake project root directory to measure or trace")]
     pub project_dir: Option<PathBuf>,
-    #[arg(long, num_args = 1.., value_parser = path)]
+    #[arg(long, num_args = 1.., value_name = "PATH", value_parser = path, help = "Relative source files or directories to measure")]
     pub paths: Vec<PathBuf>,
-    #[arg(long, value_parser = positive)]
+    #[arg(long, value_name = "N", value_parser = positive, help = "Maximum parallel file workers")]
     pub jobs: Option<usize>,
-    #[arg(long, value_parser = value)]
+    #[arg(long, value_name = "FILE_OR_JSON", value_parser = value, help = "Existing detail=none profile JSON or file://PATH")]
     pub profile: Option<String>,
-    #[arg(long, default_value = "10", value_parser = positive)]
+    #[arg(long, default_value = "10", value_name = "N", value_parser = positive, help = "Maximum number of hotspots to list")]
     pub limit: usize,
-    #[arg(long, value_parser = detail)]
+    #[arg(long, value_name = "none|steps", value_parser = detail, help = "Whether to run the traced tactic breakdown")]
     pub detail: Option<Detail>,
 }
 
 #[derive(Args)]
 pub struct Compare {
-    #[arg(long, value_parser = value)]
+    #[arg(long, value_name = "FILE_OR_JSON", value_parser = value, help = "Baseline profile JSON or file://PATH")]
     pub base_profile: String,
-    #[arg(long, value_parser = value)]
+    #[arg(long, value_name = "FILE_OR_JSON", value_parser = value, help = "Candidate profile JSON or file://PATH")]
     pub head_profile: String,
-    #[arg(long, default_value = "1", value_parser = natural)]
+    #[arg(long, default_value = "1", value_name = "PERCENT", value_parser = natural, help = "Strict relative heartbeat growth threshold in percent")]
     pub relative_threshold_percent: u64,
-    #[arg(long, default_value = "1000", value_parser = natural)]
+    #[arg(long, default_value = "1000", value_name = "HEARTBEATS", value_parser = natural, help = "Strict absolute heartbeat growth threshold")]
     pub absolute_threshold_heartbeats: u64,
 }
 
