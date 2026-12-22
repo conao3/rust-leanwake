@@ -14,6 +14,7 @@ use std::sync::{
 };
 
 const PROTOCOL_VERSION: u32 = 1;
+const QUERY_CHUNK_SIZE: usize = 512;
 static NEXT_RESPONSE_DIR: AtomicUsize = AtomicUsize::new(0);
 
 struct ResponseDir(PathBuf);
@@ -49,6 +50,8 @@ struct Metadata {
     path: PathBuf,
     module: String,
     registered: bool,
+    #[serde(default)]
+    weak_arguments: Vec<String>,
     arguments: Vec<String>,
     options: Value,
 }
@@ -89,8 +92,18 @@ fn lake(root: &Path) -> Command {
 }
 
 fn query(root: &Path, targets: &[String]) -> Result<Vec<Value>> {
-    let bytes = process::checked(lake(root).args(["-J", "query"]).args(targets))?;
-    serde_json::Deserializer::from_slice(&bytes)
+    let mut results = Vec::with_capacity(targets.len());
+    for chunk in targets.chunks(QUERY_CHUNK_SIZE) {
+        let bytes = process::checked(lake(root).args(["-J", "query"]).args(chunk))?;
+        for value in serde_json::Deserializer::from_slice(&bytes).into_iter::<Value>() {
+            results.push(value?);
+        }
+    }
+    Ok(results)
+}
+
+fn parse_json_stream(bytes: &[u8]) -> Result<Vec<Value>> {
+    serde_json::Deserializer::from_slice(bytes)
         .into_iter::<Value>()
         .map(|value| value.map_err(Error::from))
         .collect()
@@ -188,10 +201,20 @@ fn prepare(
     if files.is_empty() {
         return Err(Error::parameter("no Lean source files selected"));
     }
-    let info: ProjectInfo = serde_json::from_slice(&process::checked(
-        lake(root).arg("env").arg(helper).args(&files),
-    )?)?;
-    let mut prepared = Vec::new();
+    let files_input = serde_json::to_vec(&files)?;
+    let mut helper_cmd = lake(root);
+    helper_cmd.arg("env").arg(helper);
+    let helper_output = process::run(&mut helper_cmd, Some(&files_input))?;
+    if !helper_output.status.success() {
+        return Err(Error::target(format!(
+            "{helper_cmd:?}: {}",
+            String::from_utf8_lossy(&helper_output.stderr)
+        )));
+    }
+    let info: ProjectInfo = serde_json::from_slice(&helper_output.stdout)?;
+    let mut prepared = Vec::with_capacity(info.files.len());
+    let mut registered_indices = Vec::new();
+    let mut unregistered_indices = Vec::new();
     for metadata in info.files {
         let path = metadata
             .path
@@ -202,38 +225,76 @@ fn prepare(
             .replace('\\', "/");
         let bytes = std::fs::read(&metadata.path).map_err(|e| Error::io(&metadata.path, e))?;
         let source_sha256 = sha256(&bytes);
-        let setup = if std::str::from_utf8(&bytes).is_err() {
+        let valid_utf8 = std::str::from_utf8(&bytes).is_ok();
+        if !valid_utf8 {
             eprintln!("leanwake: cannot prepare {path}: source is not valid UTF-8");
-            None
+        } else if metadata.registered {
+            registered_indices.push(prepared.len());
         } else {
-            let mut command = lake(root);
-            if metadata.registered {
-                command.args(["-J", "query", &format!("+{}:setup", metadata.module)]);
-            } else {
-                command.arg("setup-file").arg(&metadata.path);
-            }
-            let output = process::run(&mut command, None)?;
-            if output.status.success() {
-                let mut setup: Value = serde_json::from_slice(&output.stdout)?;
-                if !metadata.registered {
-                    setup["options"] = metadata.options.clone();
-                    setup["name"] = json!(metadata.module);
-                }
-                Some(setup)
-            } else {
-                eprintln!(
-                    "leanwake: cannot prepare {path}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                None
-            }
-        };
+            unregistered_indices.push(prepared.len());
+        }
         prepared.push(Prepared {
             metadata,
             path,
-            setup,
+            setup: None,
             source_sha256,
         });
+    }
+    for chunk in registered_indices.chunks(QUERY_CHUNK_SIZE) {
+        let targets: Vec<_> = chunk
+            .iter()
+            .map(|&idx| format!("+{}:setup", prepared[idx].metadata.module))
+            .collect();
+        let batch = if chunk.len() > 1 {
+            let output = process::run(lake(root).args(["-J", "query"]).args(&targets), None)?;
+            if output.status.success() {
+                parse_json_stream(&output.stdout)
+                    .ok()
+                    .filter(|values| values.len() == chunk.len())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(setups) = batch {
+            for (&idx, setup) in chunk.iter().zip(setups) {
+                prepared[idx].setup = Some(setup);
+            }
+        } else {
+            for (&idx, target) in chunk.iter().zip(&targets) {
+                let output = process::run(lake(root).args(["-J", "query", target]), None)?;
+                if output.status.success() {
+                    prepared[idx].setup = Some(serde_json::from_slice(&output.stdout)?);
+                } else {
+                    eprintln!(
+                        "leanwake: cannot prepare {}: {}",
+                        prepared[idx].path,
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+            }
+        }
+    }
+    for idx in unregistered_indices {
+        let output = process::run(
+            lake(root)
+                .arg("setup-file")
+                .arg(&prepared[idx].metadata.path),
+            None,
+        )?;
+        if output.status.success() {
+            let mut setup: Value = serde_json::from_slice(&output.stdout)?;
+            setup["options"] = prepared[idx].metadata.options.clone();
+            setup["name"] = json!(prepared[idx].metadata.module);
+            prepared[idx].setup = Some(setup);
+        } else {
+            eprintln!(
+                "leanwake: cannot prepare {}: {}",
+                prepared[idx].path,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
     Ok((prepared, info.environment))
 }
@@ -297,6 +358,7 @@ fn measure(ctx: &MeasureContext<'_>, response_path: &Path, file: &Prepared) -> R
         "responsePath": response_path,
         "path": file.path,
         "setup": setup,
+        "weakArguments": file.metadata.weak_arguments,
         "arguments": file.metadata.arguments,
         "detail": ctx.options.detail.as_str(),
         "stepThresholdNs": ctx.options.step_threshold_ns,

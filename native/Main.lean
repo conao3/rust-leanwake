@@ -8,6 +8,7 @@ structure Request where
   responsePath : Option String := none
   path : String
   setup : ModuleSetup
+  weakArguments : Array String := #[]
   arguments : Array String
   detail : String
   stepThresholdNs : Nat
@@ -37,27 +38,38 @@ def measurementOptions (tracing : Tracing) (opts : Options) : Options :=
 initialize currentTracing : IO.Ref Tracing ←
   IO.mkRef { traced := false, selective := false, captureMs := 0 }
 
-initialize wrappedCommands : SimpleScopedEnvExtension Name (PHashSet Name) ←
+initialize wrappedCommands : SimpleScopedEnvExtension (Name × Name) (PHashSet (Name × Name)) ←
   registerSimpleScopedEnvExtension { initial := {}, addEntry := (·.insert ·) }
 
 def forceSynchronous (env : Environment) : Environment := Id.run do
   let wrapped := wrappedCommands.getState env
-  let mut names := wrapped
   let state := Command.commandElabAttribute.ext.getState env
-  for entry in state.table.fold (init := []) (fun entries _ es => es ++ entries) do
-    names := names.insert entry.declName
+  let (names, missing) := state.table.fold (init := (wrapped, (#[] : Array SyntaxNodeKind)))
+    fun (names, missing) kind entries => Id.run do
+      let mut names := names
+      let mut kindMissing := false
+      for entry in entries do
+        if !wrapped.contains (kind, entry.declName) then
+          names := names.insert (kind, entry.declName)
+          kindMissing := true
+      return (names, if kindMissing then missing.push kind else missing)
+  if missing.isEmpty then
+    return env
   let env := Command.commandElabAttribute.ext.modifyState env fun s =>
-    { s with table := s.table.fold (init := {}) fun table kind entries =>
-      table.insert kind (entries.map fun entry =>
-        if wrapped.contains entry.declName then entry else
-          { entry with value := fun stx => do
-            let tracing ← currentTracing.get
-            Command.modifyScope fun scope =>
-              { scope with opts := measurementOptions tracing scope.opts }
-            try entry.value stx
-            finally
+    { s with table := missing.foldl (init := s.table) fun table kind =>
+      match table.find? kind with
+      | none => table
+      | some entries =>
+        table.insert kind (entries.map fun entry =>
+          if wrapped.contains (kind, entry.declName) then entry else
+            { entry with value := fun stx => do
+              let tracing ← currentTracing.get
               Command.modifyScope fun scope =>
-                { scope with opts := measurementOptions tracing scope.opts } }) }
+                { scope with opts := measurementOptions tracing scope.opts }
+              try entry.value stx
+              finally
+                Command.modifyScope fun scope =>
+                  { scope with opts := measurementOptions tracing scope.opts } }) }
   return wrappedCommands.modifyState env fun _ => names
 
 def settleSnapshots (tasks : Array (Language.SnapshotTask Language.SnapshotTree)) : IO Unit := do
@@ -93,20 +105,31 @@ def wrapSourceTactic (original : Tactic.Tactic) : Tactic.Tactic := fun stx =>
     (fun _ => pure (.ofOriginatingSyntax stx (MessageData.ofSyntax stx)))
     (original stx) (tag := stx.getKind.toString)
 
-initialize wrappedTactics : SimpleScopedEnvExtension Name (PHashSet Name) ←
+initialize wrappedTactics : SimpleScopedEnvExtension (Name × Name) (PHashSet (Name × Name)) ←
   registerSimpleScopedEnvExtension { initial := {}, addEntry := (·.insert ·) }
 
 def instrumentTactics (env : Environment) : Environment := Id.run do
   let wrapped := wrappedTactics.getState env
-  let mut names := wrapped
   let state := Tactic.tacticElabAttribute.ext.getState env
-  for entry in state.table.fold (init := []) (fun entries _ es => es ++ entries) do
-    names := names.insert entry.declName
+  let (names, missing) := state.table.fold (init := (wrapped, (#[] : Array SyntaxNodeKind)))
+    fun (names, missing) kind entries => Id.run do
+      let mut names := names
+      let mut kindMissing := false
+      for entry in entries do
+        if !wrapped.contains (kind, entry.declName) then
+          names := names.insert (kind, entry.declName)
+          kindMissing := true
+      return (names, if kindMissing then missing.push kind else missing)
+  if missing.isEmpty then
+    return env
   let env := Tactic.tacticElabAttribute.ext.modifyState env fun s =>
-    { s with table := s.table.fold (init := {}) fun table kind entries =>
-      table.insert kind (entries.map fun entry =>
-        if wrapped.contains entry.declName then entry else
-          { entry with value := wrapSourceTactic entry.value }) }
+    { s with table := missing.foldl (init := s.table) fun table kind =>
+      match table.find? kind with
+      | none => table
+      | some entries =>
+        table.insert kind (entries.map fun entry =>
+          if wrapped.contains (kind, entry.declName) then entry else
+            { entry with value := wrapSourceTactic entry.value }) }
   return wrappedTactics.modifyState env fun _ => names
 
 def syntaxRange (fm : FileMap) (stx : Syntax) : Json :=
@@ -149,7 +172,7 @@ def collectNames (before after : Environment) : Array String := Id.run do
   let mut names : Array (Name × DeclarationRanges) := #[]
   for (name, _) in after.constants.map₂.toList do
     if !before.contains name then
-      if let some range := declRangeExt.find? (level := .exported) after name then
+      if let some range := declRangeExt.find? (level := .private) after name then
         names := names.push (name, range)
   names := names.qsort fun a b =>
     if a.2.range.pos == b.2.range.pos then a.1.toString < b.1.toString
@@ -214,10 +237,14 @@ def measureCommands (path input : String) (steps : Bool) (threshold : Nat) (capt
     let source := String.Pos.Raw.extract input start stop
     let names := collectNames cs.env state.env
     let kind := cmd.getKind.toString
-    let occurrence := occurrences.getD (kind, source) 0 + 1
-    occurrences := occurrences.insert (kind, source) occurrence
-    let key := if let some name := names[0]? then name else
-      s!"{path}::{kind.splitOn "." |>.getLast!}:{(Leanwake.sha256 source).take 12}#{occurrence}"
+    let key ← if let some name := names[0]? then
+      pure name
+    else do
+      let shortKind := kind.splitOn "." |>.getLast!
+      let hash12 := ((Leanwake.sha256 source).take 12).copy
+      let occurrence := occurrences.getD (shortKind, hash12) 0 + 1
+      occurrences := occurrences.insert (shortKind, hash12) occurrence
+      pure s!"{path}::{shortKind}:{hash12}#{occurrence}"
     let fields := [
       ("Key", toJson key), ("Kind", toJson kind), ("Names", toJson names),
       ("Range", Json.mkObj [("Start", positionJson (ictx.fileMap.toPosition start)),
@@ -234,13 +261,24 @@ def measureCommands (path input : String) (steps : Bool) (threshold : Nat) (capt
 
 def setConfigOption (opts : Options) (arg : String) : IO Options := do
   let parts := arg.splitOn "="
-  let name := parts.head!.toName
-  if parts.length < 2 then throw <| IO.userError s!"invalid Lean option: {arg}"
+  let rawName := parts.head!
+  let name := rawName.toName
+  if parts.length < 2 || rawName.isEmpty || name.isAnonymous then
+    throw <| IO.userError s!"invalid Lean option: {arg}"
   let value := String.intercalate "=" parts.tail!
   if let some decl := (← getOptionDecls).find? name then
     Language.Lean.setOption opts decl name value
   else
     pure (opts.set name value)
+
+def parseArguments (args : Array String) : IO Options := do
+  let mut opts := Options.empty
+  for arg in args do
+    if arg.startsWith "-D" then
+      opts ← setConfigOption opts (arg.drop 2).copy
+    else
+      throw <| IO.userError s!"unsupported Lake Lean argument: {arg}"
+  return opts
 
 unsafe def profile (req : Request) : IO Json := do
   unless req.detail == "none" || req.detail == "steps" do
@@ -251,24 +289,26 @@ unsafe def profile (req : Request) : IO Json := do
   enableInitializersExecution
   let input ← IO.FS.readFile req.path
   let ictx := Parser.mkInputContext input req.path
-  let mut opts := Options.empty
-  for arg in req.arguments do
-    if arg.startsWith "-D" then
-      opts ← setConfigOption opts (arg.drop 2).copy
-    else
-      throw <| IO.userError s!"unsupported Lake Lean argument: {arg}"
-  opts := opts.mergeBy (fun _ _ value => value) req.setup.options.toOptions
+  let weakOpts ← parseArguments req.weakArguments
+  let setupOpts := req.setup.options.toOptions
+  let strongOpts ← parseArguments req.arguments
+  let headerOpts := (weakOpts.mergeBy (fun _ _ value => value) setupOpts).mergeBy
+    (fun _ _ value => value) strongOpts
   let (header, ps, messages) ← Parser.parseHeader ictx
   let header : HeaderSyntax := header
   let start ← IO.monoNanosNow
   req.setup.dynlibs.forM Lean.loadDynlib
   let (env, messages) ← processHeaderCore header.startPos
     (req.setup.imports?.getD header.imports) (req.setup.isModule || header.isModule)
-    opts messages ictx (plugins := req.setup.plugins)
+    headerOpts messages ictx (plugins := req.setup.plugins)
     (mainModule := req.setup.name) (package? := req.setup.package?)
     (arts := req.setup.importArts) (headerStx? := header)
   let stop ← IO.monoNanosNow
-  opts ← Language.Lean.reparseOptions opts
+  let weakOpts ← Language.Lean.reparseOptions weakOpts
+  let setupOpts ← Language.Lean.reparseOptions setupOpts
+  let strongOpts ← Language.Lean.reparseOptions strongOpts
+  let mut opts := weakOpts.mergeBy (fun _ _ value => value) setupOpts
+  opts := opts.mergeBy (fun _ _ value => value) strongOpts
   if req.traceStarts.isSome && !steps then
     throw <| IO.userError "traceStarts requires detail steps"
   let tracing : Tracing := {

@@ -595,6 +595,28 @@ fn module_realization_snapshots_preserve_success_and_unchanged_comparisons() {
         .unwrap();
     assert_eq!(theorem["HasErrors"], false);
     assert!(theorem["Heartbeats"].as_u64().unwrap() > 100_000);
+    let non_public = rows
+        .iter()
+        .find(|row| {
+            row["Names"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n.as_str().unwrap().ends_with("nonPublicDecomp"))
+        })
+        .unwrap();
+    assert_eq!(non_public["Key"], non_public["Names"][0]);
+    let private_def = rows
+        .iter()
+        .find(|row| {
+            row["Names"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n.as_str().unwrap().ends_with("privateHelper"))
+        })
+        .unwrap();
+    assert_eq!(private_def["Key"], private_def["Names"][0]);
     let keys = |profile: &Value| {
         commands(profile)
             .iter()
@@ -2793,4 +2815,163 @@ fn missing_helpers_and_invalid_utf8_sources_report_contextual_errors() {
         .unwrap();
     assert_eq!(good_file["HasErrors"], false);
     assert!(!good_file["Commands"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn scoped_anonymous_commands_and_multi_kind_tactics_preserve_unique_keys_and_traces() {
+    let root = fixture("good");
+    std::fs::write(
+        root.join("Sample/Custom.lean"),
+        r#"import Lean
+open Lean Elab Command Tactic
+
+namespace Alpha
+scoped syntax (name := pingCmd) "ping" : command
+@[scoped command_elab pingCmd] def elabPing : CommandElab := fun _ => pure ()
+end Alpha
+
+namespace Beta
+scoped syntax (name := pingCmd) "ping" : command
+@[scoped command_elab pingCmd] def elabPing : CommandElab := fun _ => pure ()
+end Beta
+
+section
+open Alpha
+ping
+end
+
+section
+open Beta
+ping
+end
+
+syntax (name := firstTac) "first_tac" : tactic
+@[tactic firstTac] def sharedTactic : Tactic := fun _ => do
+  evalTactic (← `(tactic| exact True.intro))
+
+theorem usesFirstTac : True := by
+  first_tac
+
+syntax (name := secondTac) "second_tac" : tactic
+attribute [tactic secondTac] sharedTactic
+
+theorem usesSecondTac : True := by
+  second_tac
+"#,
+    )
+    .unwrap();
+    let output = cli(&[
+        "profile",
+        "record-profile",
+        "--project-dir",
+        root.to_str().unwrap(),
+        "--paths",
+        "Sample/Custom.lean",
+        "--detail",
+        "steps",
+    ]);
+    assert_code(&output, 0);
+    let profile: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = commands(&profile);
+    let pings: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row["Key"]
+                .as_str()
+                .unwrap()
+                .contains("Sample/Custom.lean::pingCmd:")
+        })
+        .collect();
+    assert_eq!(pings.len(), 2, "{rows:?}");
+    assert!(pings[0]["Key"].as_str().unwrap().ends_with("#1"));
+    assert!(pings[1]["Key"].as_str().unwrap().ends_with("#2"));
+    assert_ne!(pings[0]["Kind"], pings[1]["Kind"]);
+
+    let cmp = comparison(&profile, &profile, &[], 0);
+    assert_eq!(cmp["Summary"]["Regressed"], 0);
+    assert_eq!(cmp["Summary"]["Unchanged"], rows.len());
+
+    for (thm, expected_kind) in [("usesFirstTac", "firstTac"), ("usesSecondTac", "secondTac")] {
+        let row = rows.iter().find(|r| r["Key"] == thm).unwrap();
+        let steps = flatten_steps(row["Steps"].as_array().unwrap());
+        assert!(
+            steps.iter().any(|s| {
+                s["Class"] == "Leanwake.tactic"
+                    && s["Kind"]
+                        .as_str()
+                        .is_some_and(|k| k.ends_with(expected_kind))
+            }),
+            "missing traced tactic {expected_kind} in {row}"
+        );
+    }
+}
+
+#[test]
+fn lake_option_precedence_and_empty_option_names_are_enforced() {
+    let root = fixture("options");
+    std::fs::write(
+        root.join("lakefile.toml"),
+        r#"name = "options"
+defaultTargets = ["Probe"]
+
+[leanOptions.weak.probe]
+enabled = false
+
+[[lean_lib]]
+name = "Config"
+
+[[lean_lib]]
+name = "Probe"
+weakLeanArgs = ["-Dweak.probe.enabled=true", "-Dweak.probe.count=1"]
+moreLeanArgs = ["-Dweak.maxRecDepth=1234", "-Dweak.probe.count=42", "-Dweak.probe.label=hello=world"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Probe.lean"),
+        r#"import Config
+open Lean Elab Command
+run_cmd do
+  let opts ← getOptions
+  unless maxRecDepth.get opts == 1234 do throwError "wrong maxRecDepth"
+  if probe.enabled.get opts then throwError "weakLeanArgs overrode leanOptions"
+  unless probe.count.get opts == 42 do throwError "moreLeanArgs did not override weakLeanArgs"
+  unless probe.label.get opts == "hello=world" do throwError "wrong String option"
+theorem configured : True := True.intro
+"#,
+    )
+    .unwrap();
+    assert_code(&lake_build(&root), 0);
+    record(&root, 0);
+
+    let broken = std::fs::read_to_string(root.join("lakefile.toml"))
+        .unwrap()
+        .replace("enabled = false", "enabled = true");
+    std::fs::write(root.join("lakefile.toml"), broken).unwrap();
+    assert!(!lake_build(&root).status.success());
+    record(&root, 254);
+
+    std::fs::write(
+        root.join("lakefile.toml"),
+        r#"name = "options"
+defaultTargets = ["Probe"]
+
+[[lean_lib]]
+name = "Config"
+
+[[lean_lib]]
+name = "Probe"
+moreLeanArgs = ["-D=bad"]
+"#,
+    )
+    .unwrap();
+    let output = cli(&[
+        "profile",
+        "record-profile",
+        "--project-dir",
+        root.to_str().unwrap(),
+    ]);
+    assert_code(&output, 254);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid Lean option"), "{stderr}");
 }

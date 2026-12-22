@@ -4,6 +4,11 @@ open Lean Lake
 
 unsafe def main (args : List String) : IO UInt32 := do
   let some root ← IO.getEnv "LEAN_SYSROOT" | throw <| IO.userError "LEAN_SYSROOT is required"
+  let paths : Array String ← if args.isEmpty then do
+      let input ← (← IO.getStdin).readToEnd
+      IO.ofExcept (Json.parse input >>= fromJson? (α := Array String))
+    else
+      pure args.toArray
   let lean ← LeanInstall.get root
   let opts : LakeOptions := {
     rootDir := "."
@@ -15,20 +20,22 @@ unsafe def main (args : List String) : IO UInt32 := do
   let some ws ← (loadWorkspace config).toBaseIO
     | throw <| IO.userError "cannot load Lake workspace"
   let mut rows := #[]
-  for path in args do
+  for path in paths do
     let path ← IO.FS.realPath path
     let row ← if let some mod := ws.findModuleBySrc? path then
         pure <| Json.mkObj [
           ("Path", toJson path.toString), ("Module", toJson mod.name.toString),
           ("Registered", toJson true),
-          ("Arguments", toJson (mod.weakLeanArgs ++ mod.leanArgs)),
+          ("WeakArguments", toJson mod.weakLeanArgs),
+          ("Arguments", toJson mod.leanArgs),
           ("Options", toJson mod.leanOptions)]
       else do
         let name ← moduleNameOfFileName path (some ws.root.dir)
         pure <| Json.mkObj [
           ("Path", toJson path.toString), ("Module", toJson name.toString),
           ("Registered", toJson false),
-          ("Arguments", toJson (ws.root.weakLeanArgs ++ ws.root.moreLeanArgs)),
+          ("WeakArguments", toJson ws.root.weakLeanArgs),
+          ("Arguments", toJson ws.root.moreLeanArgs),
           ("Options", toJson ws.root.leanOptions)]
     rows := rows.push row
   let mut environment := #[]
