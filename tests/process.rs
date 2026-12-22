@@ -1,5 +1,6 @@
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,6 +27,7 @@ impl Drop for Descendant {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn running(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
@@ -34,6 +36,67 @@ fn running(pid: i32) -> bool {
                 .map(|(_, tail)| !tail.starts_with('Z'))
         })
         .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn running(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        true
+    } else {
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parent_pid(pid: i32) -> i32 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    stat.rsplit_once(") ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parent_pid(pid: i32) -> i32 {
+    let output = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn executable_name(pid: i32) -> String {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn executable_name(pid: i32) -> String {
+    let output = Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    Path::new(text.trim())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn project(source: &str) -> PathBuf {
@@ -68,6 +131,14 @@ fn command(root: &Path) -> Command {
         .args(["--paths", "Probe.lean"])
         .stdout(Stdio::null())
         .stderr(std::fs::File::create(root.join("host.stderr")).unwrap());
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            Ok(())
+        });
+    }
     command
 }
 
@@ -118,28 +189,10 @@ fn interrupt(signal: i32) {
     );
     let mut host = Host(command(&root).spawn().unwrap());
     let compiler = ready(&root, &mut host, "compiler.pid");
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", compiler.0)).unwrap();
-    let parent = stat
-        .rsplit_once(") ")
-        .unwrap()
-        .1
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let lake = Descendant(parent);
+    let lake = Descendant(parent_pid(compiler.0));
     assert_ne!(lake.0, host.0.id() as i32);
-    let executable = std::fs::read_link(format!("/proc/{}/exe", lake.0)).unwrap();
-    assert!(
-        executable
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .contains("lake"),
-        "{}",
-        executable.display()
-    );
+    let executable = executable_name(lake.0);
+    assert!(executable.contains("lake"), "{executable}");
     assert_eq!(unsafe { libc::kill(host.0.id() as i32, signal) }, 0);
     wait_host(&mut host);
     assert_stopped(&compiler);
@@ -159,6 +212,30 @@ fn lake_compiler_descendants_die_after_sigterm() {
 #[test]
 fn lake_compiler_descendants_die_after_sigint() {
     interrupt(libc::SIGINT);
+}
+
+#[test]
+fn lake_compiler_descendants_die_after_supervisor_sigterm() {
+    let root = project(
+        "import Lean\nrun_cmd do\n  IO.FS.writeFile \"compiler.pid\" (toString (← IO.Process.getPID))\n  IO.sleep 3600000\n",
+    );
+    let mut host = Host(command(&root).spawn().unwrap());
+    let compiler = ready(&root, &mut host, "compiler.pid");
+    let lake = Descendant(parent_pid(compiler.0));
+    let supervisor = Descendant(parent_pid(lake.0));
+    assert_eq!(parent_pid(supervisor.0), host.0.id() as i32);
+    let lake_exe = executable_name(lake.0);
+    assert!(lake_exe.contains("lake"), "{lake_exe}");
+    let supervisor_exe = executable_name(supervisor.0);
+    assert!(
+        supervisor_exe.contains("leanwake-supervisor"),
+        "{supervisor_exe}"
+    );
+    assert_eq!(unsafe { libc::kill(supervisor.0, libc::SIGTERM) }, 0);
+    assert_eq!(wait_host(&mut host).code(), Some(254));
+    assert_stopped(&compiler);
+    assert_stopped(&lake);
+    assert_stopped(&supervisor);
 }
 
 #[test]
@@ -233,4 +310,13 @@ fn input_write_errors_stop_descendants_before_joining_readers() {
     let descendant = ready(&root, &mut host, "descendant.pid");
     assert_eq!(wait_host(&mut host).code(), Some(255));
     assert_stopped(&descendant);
+}
+
+#[test]
+fn supervisor_rejects_unopened_control_fd() {
+    let output = Command::new(env!("CARGO_BIN_EXE_leanwake-supervisor"))
+        .args(["--control-fd", "999", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(255));
 }
