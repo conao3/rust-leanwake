@@ -270,7 +270,7 @@ def main():
             args.output_dir.mkdir(parents=True, exist_ok=True)
             target.write_bytes(result)
             print(f"Wrote report: {target}")
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         parser.exit(1, f"Cannot generate report: {error}\n")
 
 

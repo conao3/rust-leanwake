@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import platform
 import shutil
 import subprocess
 import time
@@ -12,6 +13,31 @@ def positive(value):
     if number < 1:
         raise argparse.ArgumentTypeError("must be positive")
     return number
+
+
+def detect_cpu_model(cpuinfo=Path("/proc/cpuinfo")):
+    try:
+        for line in cpuinfo.read_text().splitlines():
+            if line.startswith("model name") and ":" in line:
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    if shutil.which("sysctl"):
+        try:
+            brand = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+            if brand:
+                return brand
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return platform.processor() or "unknown"
+
+
+def detect_nproc():
+    return os.cpu_count() or 1
 
 
 def utc_now():
@@ -158,14 +184,6 @@ def main():
         str(root / "target/debug/leanwake"),
         "profile",
     ]
-    cpu_model = next(
-        (
-            line.split(":", 1)[1].strip()
-            for line in Path("/proc/cpuinfo").read_text().splitlines()
-            if line.startswith("model name")
-        ),
-        "unknown",
-    )
     metadata = {
         "MathlibCommit": revision,
         "Toolchain": capture(["lean", "--version"]),
@@ -173,8 +191,8 @@ def main():
         "Jobs": args.jobs,
         "Limit": args.limit,
         "Paths": args.paths,
-        "CpuModel": cpu_model,
-        "Nproc": int(capture(["nproc"])),
+        "CpuModel": detect_cpu_model(),
+        "Nproc": detect_nproc(),
         "StartUtc": utc_now(),
     }
     code = measure(

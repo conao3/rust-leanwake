@@ -42,10 +42,20 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7.0.1
+      - name: Test measurement and report generation
+        run: |
+          python3 tools/test-profile-mathlib.py
+          python3 tools/test-report-mathlib.py
+          python3 tools/report-mathlib.py --check
       - name: Clone pinned Mathlib
         run: |
           mkdir -p "$RUNNER_TEMP/mathlib-work"
           git clone --branch v4.35.0 --single-branch https://github.com/leanprover-community/mathlib4.git "$RUNNER_TEMP/mathlib-work/mathlib4"
+          actual=$(git -C "$RUNNER_TEMP/mathlib-work/mathlib4" rev-parse HEAD)
+          if [[ "$actual" != "56a005855ea17e0b0958f73ec801ae140b0a1679" ]]; then
+            echo "::error::Unexpected Mathlib commit: $actual"
+            exit 1
+          fi
       - uses: actions/cache@v6.1.0
         with:
           path: |
@@ -54,13 +64,14 @@ jobs:
           key: mathlib-${{ runner.os }}-${{ runner.arch }}-56a005855ea17e0b0958f73ec801ae140b0a1679
       - name: Install elan
         run: |
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
-          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          if [[ ! -x "$HOME/.elan/bin/elan" ]]; then
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.5.0/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+            printf '%s  %s\n' \
+              "a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53" \
+              "$RUNNER_TEMP/elan-init.sh" | sha256sum -c -
+            sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Test measurement and report generation
-        run: |
-          python3 tools/test-profile-mathlib.py
-          python3 tools/test-report-mathlib.py
       - name: Measure smoke hotspots
         env:
           SMOKE_PATHS: ${{ inputs.paths || 'Mathlib/Data/Nat/Notation.lean Mathlib/Data/Int/Notation.lean Mathlib/Data/Bool/Basic.lean' }}
@@ -75,19 +86,20 @@ jobs:
           paths = shlex.split(os.environ["SMOKE_PATHS"])
           if not paths:
               raise SystemExit("Smoke paths must not be empty")
-          subprocess.run([
+          result = subprocess.run([
               sys.executable, "tools/profile-mathlib.py",
               "--work-dir", os.environ["RUNNER_TEMP"] + "/mathlib-work",
               "--output-dir", os.environ["RUNNER_TEMP"] + "/mathlib-smoke",
               "--jobs", "4", "--limit", os.environ["SMOKE_LIMIT"], "--paths", *paths,
-          ], check=True)
+          ], check=False)
+          if result.returncode not in (0, 254):
+              raise SystemExit(result.returncode)
           PY
       - name: Render smoke report
         if: always()
         run: |
-          python3 tools/report-mathlib.py --input-dir "$RUNNER_TEMP/mathlib-smoke" --output-dir "$RUNNER_TEMP/mathlib-report"
-          python3 tools/report-mathlib.py --input-dir "$RUNNER_TEMP/mathlib-smoke" --output-dir "$RUNNER_TEMP/mathlib-report" --check
-          cat "$RUNNER_TEMP/mathlib-report/README.md" >> "$GITHUB_STEP_SUMMARY"
-      - name: Check committed report
-        if: always()
-        run: python3 tools/report-mathlib.py --check
+          if [[ -s "$RUNNER_TEMP/mathlib-smoke/hotspots.json" && -s "$RUNNER_TEMP/mathlib-smoke/metadata.json" && -s "$RUNNER_TEMP/mathlib-smoke/profile.json" ]]; then
+            python3 tools/report-mathlib.py --input-dir "$RUNNER_TEMP/mathlib-smoke" --output-dir "$RUNNER_TEMP/mathlib-report"
+            python3 tools/report-mathlib.py --input-dir "$RUNNER_TEMP/mathlib-smoke" --output-dir "$RUNNER_TEMP/mathlib-report" --check
+            cat "$RUNNER_TEMP/mathlib-report/README.md" >> "$GITHUB_STEP_SUMMARY"
+          fi

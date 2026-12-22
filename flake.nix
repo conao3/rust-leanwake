@@ -31,6 +31,7 @@
           ...
         }:
         let
+          version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
           lean =
             assert pkgs.lib.assertMsg (
               pkgs.lean4.version == "4.35.0"
@@ -38,8 +39,19 @@
             pkgs.lean4;
           adapter = pkgs.stdenv.mkDerivation {
             pname = "leanwake-adapter";
-            version = "0.2.1";
-            src = ./native;
+            inherit version;
+            src = pkgs.lib.fileset.toSource {
+              root = ./native;
+              fileset = pkgs.lib.fileset.unions [
+                ./native/Main.lean
+                ./native/Makefile
+                ./native/Project.lean
+                ./native/Sha256.lean
+                ./native/lake-manifest.json
+                ./native/lakefile.toml
+                ./native/lean-toolchain
+              ];
+            };
             nativeBuildInputs = [
               lean
               pkgs.makeWrapper
@@ -57,8 +69,23 @@
           packages.adapter = adapter;
           packages.default = pkgs.rustPlatform.buildRustPackage {
             pname = "leanwake";
-            version = "0.2.1";
-            src = ./.;
+            inherit version;
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./README.md
+                ./build.rs
+                ./leanfran.manifest.json
+                ./.leanfran/.gitignore
+                ./.leanfran/rust/cache
+                ./native/Sha256.lean
+                ./src
+                ./tests
+                ./tools/check-package.py
+              ];
+            };
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.makeWrapper ];
             nativeCheckInputs = [ lean ];

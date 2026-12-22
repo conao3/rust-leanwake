@@ -6,7 +6,10 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
-measure = runpy.run_path(str(Path(__file__).with_name("profile-mathlib.py")))["measure"]
+loaded = runpy.run_path(str(Path(__file__).with_name("profile-mathlib.py")))
+measure = loaded["measure"]
+detect_cpu_model = loaded["detect_cpu_model"]
+detect_nproc = loaded["detect_nproc"]
 
 
 class MeasurementTests(unittest.TestCase):
@@ -56,6 +59,22 @@ class MeasurementTests(unittest.TestCase):
                 self.assertEqual(
                     (output / "stderr.log").read_text(), "diagnostic\n" * len(codes)
                 )
+
+    def test_host_cpu_detection_fallbacks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cpuinfo = Path(directory) / "cpuinfo"
+            cpuinfo.write_text("processor\t: 0\nmodel name\t: Test CPU\n")
+            self.assertEqual(detect_cpu_model(cpuinfo), "Test CPU")
+            missing = Path(directory) / "missing-cpuinfo"
+            with (
+                patch("shutil.which", return_value=None),
+                patch("platform.processor", return_value=""),
+            ):
+                self.assertEqual(detect_cpu_model(missing), "unknown")
+        with patch("os.cpu_count", return_value=None):
+            self.assertEqual(detect_nproc(), 1)
+        with patch("os.cpu_count", return_value=12):
+            self.assertEqual(detect_nproc(), 12)
 
 
 if __name__ == "__main__":

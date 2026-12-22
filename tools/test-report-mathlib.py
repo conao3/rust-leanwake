@@ -325,6 +325,23 @@ class ReportTests(unittest.TestCase):
             self.assertIn("errors.json", result.stderr)
             self.assertFalse((work / "errors.json").exists())
 
+    def test_deep_json_recursion_error_exits_cleanly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "hotspots.json").write_text("[" * 5000 + "]" * 5000)
+            (work / "metadata.json").write_text(json.dumps(self.metadata))
+            (work / "errors.json").write_text(
+                json.dumps({"SchemaVersion": 1, "Files": []})
+            )
+            result = subprocess.run(
+                [sys.executable, str(script), "--input-dir", str(work), "--check"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Cannot generate report:", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

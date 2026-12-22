@@ -352,9 +352,9 @@ def main():
         ],
         check=True,
     )
-    scratch = Path(".claude-dev/scratch")
-    scratch.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=scratch) as directory:
+    scratch = Path("target")
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="rules-", dir=scratch) as directory:
         directory = Path(directory).resolve()
         theorems = re.findall(r"^theorem\s+(\S+)", body, re.MULTILINE)
         audit = directory / "Audit.lean"

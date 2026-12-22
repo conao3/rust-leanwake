@@ -24,7 +24,7 @@ formatter = subprocess.check_output(
         "--print-out-paths",
         "--option",
         "cores",
-        "4",
+        os.environ.get("CARGO_BUILD_JOBS", "4"),
         "--max-jobs",
         "1",
         f"{root}#formatter.{system}",
