@@ -9,6 +9,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.leanfran.follows = "leanfran";
     };
+    crane.url = "github:ipetkov/crane";
     flake-parts.url = "github:hercules-ci/flake-parts";
     treefmt-nix = {
       url = "github:numtide/treefmt-nix";
@@ -64,10 +65,8 @@
               wrapProgram $out/bin/leanwake-adapter --set LEAN_SYSROOT ${lean}
             '';
           };
-        in
-        {
-          packages.adapter = adapter;
-          packages.default = pkgs.rustPlatform.buildRustPackage {
+          craneLib = inputs.crane.mkLib pkgs;
+          commonArgs = {
             pname = "leanwake";
             inherit version;
             src = pkgs.lib.fileset.toSource {
@@ -86,40 +85,49 @@
                 ./tools/check-package.py
               ];
             };
-            cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ pkgs.makeWrapper ];
-            nativeCheckInputs = [
-              lean
-              pkgs.python3
-            ];
+            strictDeps = true;
+            cargoExtraArgs = "--locked";
             LEANFRAN_OFFLINE = "1";
-            LEANWAKE_ADAPTER = "${adapter}/bin/leanwake-adapter";
-            checkPhase = ''
-              cargo test -j "$NIX_BUILD_CORES" -- --test-threads=1
-            '';
-            LEAN_SYSROOT = "${lean}";
-            postInstall = ''
-              wrapProgram $out/bin/leanwake --set LEANWAKE_ADAPTER ${adapter}/bin/leanwake-adapter --set LEAN_SYSROOT ${lean} --prefix PATH : ${pkgs.lib.makeBinPath [ lean ]} --suffix PATH : ${
-                pkgs.lib.makeBinPath [
-                  pkgs.stdenv.cc
-                  pkgs.git
-                ]
-              }
-            '';
-            doInstallCheck = true;
-            nativeInstallCheckInputs = [
-              pkgs.python3
-              pkgs.git
-            ];
-            installCheckPhase = ''
-              python3 tools/check-package.py "$out/bin/leanwake"
-            '';
-            meta = {
-              description = "Find the slowest proofs in Lean 4.35.0 Lake projects and compare elaboration profiles";
-              mainProgram = "leanwake";
-              license = pkgs.lib.licenses.asl20;
-            };
           };
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        in
+        {
+          packages.adapter = adapter;
+          packages.default = craneLib.buildPackage (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              nativeBuildInputs = [ pkgs.makeWrapper ];
+              nativeCheckInputs = [
+                lean
+                pkgs.python3
+              ];
+              LEANWAKE_ADAPTER = "${adapter}/bin/leanwake-adapter";
+              LEAN_SYSROOT = "${lean}";
+              cargoTestExtraArgs = "-- --test-threads=$((NIX_BUILD_CORES < 4 ? NIX_BUILD_CORES : 4))";
+              postInstall = ''
+                wrapProgram $out/bin/leanwake --set LEANWAKE_ADAPTER ${adapter}/bin/leanwake-adapter --set LEAN_SYSROOT ${lean} --prefix PATH : ${pkgs.lib.makeBinPath [ lean ]} --suffix PATH : ${
+                  pkgs.lib.makeBinPath [
+                    pkgs.stdenv.cc
+                    pkgs.git
+                  ]
+                }
+              '';
+              doInstallCheck = true;
+              nativeInstallCheckInputs = [
+                pkgs.python3
+                pkgs.git
+              ];
+              installCheckPhase = ''
+                python3 tools/check-package.py "$out/bin/leanwake"
+              '';
+              meta = {
+                description = "Find the slowest proofs in Lean 4.35.0 Lake projects and compare elaboration profiles";
+                mainProgram = "leanwake";
+                license = pkgs.lib.licenses.asl20;
+              };
+            }
+          );
           devShells.default = pkgs.mkShell {
             packages = [
               inputs.leanfran.packages.${system}.leanfran

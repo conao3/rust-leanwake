@@ -336,6 +336,10 @@ Leankeel checks the extracted modules with the six deny rules in `leankeel.toml`
 The check also audits the axioms of every theorem and runs CLI acceptance tests.
 `nix build` sets `LEANFRAN_OFFLINE=1` and builds from the committed cache inside the
 network-isolated Nix build. A missing cache is an error.
+`flake.nix` builds the package with crane. `buildDepsOnly` compiles the locked crates
+in a separate derivation that depends only on the Cargo manifests, so edits under
+`src/`, `tests/` and `native/` reuse it. Pass the adapter, Lean and wrapper inputs
+only to `buildPackage`.
 
 Every profile reader rejects a `SchemaVersion` other than 2 before decoding the rest,
 asking to record again. Comparison validation checks `Toolchain` and `Conditions`
