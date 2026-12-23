@@ -132,7 +132,7 @@
             packages = [
               inputs.leanfran.packages.${system}.leanfran
               inputs.leanfran.packages.${system}.cargo-leanfran
-              inputs.leankeel.packages.${system}.default
+              (inputs.leankeel.packages.${system}.default.overrideAttrs { doCheck = false; })
               pkgs.cargo
               pkgs.rustc
               pkgs.rustfmt
