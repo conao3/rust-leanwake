@@ -45,6 +45,7 @@ for Cargo and GitHub Actions.
 - `native/Main.lean`: synchronous elaboration, per-command tracing, ranges, names and measurements.
 - `native/Sha256.lean`: SHA-256 for source identity and unnamed command keys.
 - `tests/profile.rs` and `tests/fixtures/`: executable acceptance tests.
+- `tests/common/mod.rs`: installation of executables that tests run.
 
 The Rust host owns I/O and orchestration. Native Lean owns compiler state and
 measurement. The embedded Lean core owns classification, matching by `(Path, Key)`,
@@ -177,6 +178,14 @@ range start and then lexicographically by name. The first name is `Key`. For
 unnamed commands, hash the UTF-8 source from the syntax start to its tail,
 excluding surrounding trivia, and use the first 12 SHA-256 hex digits plus a
 one-based occurrence number for that exact kind and source in the file.
+
+Tests run on `RUST_TEST_THREADS` threads, four by default, in `make check` and on at
+most four threads in the Nix build. Each test works in its own directory under
+`target/`. Tests that start from an unmodified `good`, `hotspots` or `steps` fixture
+copy a tree built and recorded once per test process, and must not write to the shared
+original. Create files that a test executes with `common::executable`: a separate
+process writes them, so a concurrent fork cannot inherit a writable descriptor and
+make execution fail with `ETXTBSY`.
 
 Tests check repeatability, source hashing, duplicate examples, names, module
 paths, plugins, configuration mutations, heartbeat limits, syntax errors,

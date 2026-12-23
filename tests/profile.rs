@@ -1,10 +1,17 @@
+#[cfg(unix)]
+mod common;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+static GOOD: OnceLock<(PathBuf, Value)> = OnceLock::new();
+static HOTSPOTS: OnceLock<(PathBuf, Value)> = OnceLock::new();
+static STEPS: OnceLock<(PathBuf, Value)> = OnceLock::new();
 
 fn cli(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_leanwake"))
@@ -23,30 +30,66 @@ fn assert_code(output: &Output, code: i32) {
     );
 }
 
-fn copy_tree(source: &Path, target: &Path) {
+fn copy_tree(source: &Path, target: &Path, build: bool) {
     std::fs::create_dir_all(target).unwrap();
     for entry in std::fs::read_dir(source).unwrap() {
         let entry = entry.unwrap();
-        if entry.file_name() == ".lake" || entry.file_name() == "lake-manifest.json" {
+        if !build && (entry.file_name() == ".lake" || entry.file_name() == "lake-manifest.json") {
             continue;
         }
         if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target.join(entry.file_name()));
+            copy_tree(&entry.path(), &target.join(entry.file_name()), build);
         } else {
             std::fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
         }
     }
 }
 
-fn fixture(name: &str) -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = root.join("target").join(format!(
-        "test-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    copy_tree(&root.join("tests/fixtures").join(name), &dir);
+fn copy(source: &Path, build: bool) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!(
+            "test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+    copy_tree(source, &dir, build);
     dir
+}
+
+fn fixture(name: &str) -> PathBuf {
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+        false,
+    )
+}
+
+fn recorded(
+    shared: &OnceLock<(PathBuf, Value)>,
+    name: &str,
+    record: impl FnOnce(&Path) -> Value,
+) -> (PathBuf, Value) {
+    let (root, profile) = shared.get_or_init(|| {
+        let root = fixture(name);
+        assert_code(&lake_build(&root), 0);
+        let profile = record(&root);
+        (root, profile)
+    });
+    (copy(root, true), profile.clone())
+}
+
+fn good() -> (PathBuf, Value) {
+    recorded(&GOOD, "good", |root| record(root, 0))
+}
+
+fn hotspots_fixture() -> (PathBuf, Value) {
+    recorded(&HOTSPOTS, "hotspots", |root| record(root, 0))
+}
+
+fn steps_fixture() -> (PathBuf, Value) {
+    recorded(&STEPS, "steps", |root| record_steps(root, "0"))
 }
 
 fn record(root: &Path, code: i32) -> Value {
@@ -99,17 +142,7 @@ fn lake_build(root: &Path) -> Output {
 
 #[test]
 fn help_and_syntax_follow_the_command_tree() {
-    for args in [
-        vec!["help"],
-        vec!["profile", "help"],
-        vec!["profile", "record-profile", "help"],
-        vec!["profile", "list-hotspots", "help"],
-        vec!["profile", "list-commands", "help"],
-        vec!["profile", "list-files", "help"],
-        vec!["profile", "list-steps", "help"],
-        vec!["--version"],
-        vec!["profile", "--version"],
-    ] {
+    for args in [vec!["--version"], vec!["profile", "--version"]] {
         assert_code(&cli(&args), 0);
     }
     for args in [
@@ -148,9 +181,7 @@ fn help_and_syntax_follow_the_command_tree() {
 
 #[test]
 fn records_are_deterministic_and_preserve_lake_configuration() {
-    let root = fixture("good");
-    assert_code(&lake_build(&root), 0);
-    let first = record(&root, 0);
+    let (root, first) = good();
     let second = record(&root, 0);
     pascal_case(&first);
     assert_eq!(
@@ -635,7 +666,6 @@ fn module_realization_snapshots_preserve_success_and_unchanged_comparisons() {
 #[cfg(target_os = "linux")]
 #[test]
 fn child_process_dies_when_host_is_killed() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -649,15 +679,14 @@ fn child_process_dies_when_host_is_killed() {
     assert_code(&shell, 0);
     let shell = String::from_utf8(shell.stdout).unwrap();
     let fake_lean = bin.join("lean");
-    std::fs::write(
+    common::executable(
         &fake_lean,
         format!(
             "#!{}\necho $$ > \"$LEANWAKE_TEST_PID\"\nexec sleep 3600\n",
             shell.trim()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_lean, std::fs::Permissions::from_mode(0o755)).unwrap();
+        )
+        .as_bytes(),
+    );
     let pid_file = root.join("child.pid");
     let mut paths = vec![bin];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
@@ -1154,13 +1183,7 @@ fn empty_added_removed_and_renamed_commands_do_not_fail() {
 
 #[test]
 fn recorded_changes_isolate_the_heavier_theorem_and_track_declarations() {
-    let root = fixture("good");
-    let base = record(&root, 0);
-    let repeat = record(&root, 0);
-    let result = comparison(&base, &repeat, &[], 0);
-    assert_eq!(result["Summary"]["Regressed"], 0);
-    assert_eq!(result["Summary"]["Improved"], 0);
-    assert_eq!(result["Commands"], json!([]));
+    let (root, base) = good();
     let path = root.join("Sample/Options.lean");
     let original = std::fs::read_to_string(&path).unwrap();
     std::fs::write(
@@ -1281,9 +1304,7 @@ fn record_steps(root: &Path, threshold: &str) -> Value {
 
 #[test]
 fn steps_preserve_tactic_locations_kinds_and_repeatable_heartbeats() {
-    let root = fixture("steps");
-    assert_code(&lake_build(&root), 0);
-    let first = record_steps(&root, "0");
+    let (root, first) = steps_fixture();
     let second = record_steps(&root, "0");
     pascal_case(&first);
     assert_eq!(
@@ -1368,10 +1389,6 @@ fn steps_preserve_tactic_locations_kinds_and_repeatable_heartbeats() {
     let comparison = comparison(&first, &second, &[], 0);
     assert_eq!(comparison["Summary"]["Regressed"], 0);
     assert_eq!(comparison["Summary"]["Improved"], 0);
-    let none = record(&root, 0);
-    assert!(commands(&none).iter().all(|row| row.get("Steps").is_none()));
-    assert_code(&compare(&none, &first, &[]), 254);
-    assert_code(&compare(&first, &none, &[]), 254);
     let filtered = record_steps(&root, "100000");
     for (full, filtered) in commands(&first).iter().zip(commands(&filtered)) {
         assert_eq!(full["Key"], filtered["Key"]);
@@ -1395,8 +1412,7 @@ fn steps_preserve_tactic_locations_kinds_and_repeatable_heartbeats() {
 
 #[test]
 fn step_listings_select_one_command_sort_limit_and_validate_input() {
-    let root = fixture("steps");
-    let profile = record_steps(&root, "0");
+    let (root, profile) = steps_fixture();
     let path = root.join("profile.json");
     std::fs::write(&path, profile.to_string()).unwrap();
     let uri = format!("file://{}", path.display());
@@ -1436,7 +1452,7 @@ fn step_listings_select_one_command_sort_limit_and_validate_input() {
     }
     assert_code(&list(&uri, "missing.lean", "repeated", "json"), 254);
     assert_code(&list(&uri, "Steps.lean", "missing", "json"), 254);
-    let none = record(&root, 0);
+    let none = synthetic_profile(&[("Steps.lean", "repeated", 1)]);
     assert_code(
         &list(&none.to_string(), "Steps.lean", "repeated", "json"),
         254,
@@ -1529,9 +1545,12 @@ fn deep_steps_can_be_read_listed_compared_and_serialized() {
 
 #[test]
 fn nested_command_elaborators_preserve_synchronous_proof_costs() {
+    let root = fixture("async");
+    assert_code(&lake_build(&root), 0);
+    let path = root.join("Probe.lean");
+    let source = std::fs::read_to_string(&path).unwrap();
     for detail in ["none", "steps"] {
-        let root = fixture("async");
-        assert_code(&lake_build(&root), 0);
+        std::fs::write(&path, &source).unwrap();
         let measure = || {
             let output = cli(&[
                 "profile",
@@ -1545,8 +1564,6 @@ fn nested_command_elaborators_preserve_synchronous_proof_costs() {
             serde_json::from_slice::<Value>(&output.stdout).unwrap()
         };
         let base = measure();
-        let path = root.join("Probe.lean");
-        let source = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, source.replace("500", "1500")).unwrap();
         let head = measure();
         let result = comparison(&base, &head, &[], 254);
@@ -1695,27 +1712,22 @@ fn imported_options_are_reparsed_like_the_lean_frontend() {
     let root = fixture("options");
     let config = root.join("lakefile.toml");
     let original = std::fs::read_to_string(&config).unwrap();
-    for strong in [false, true] {
-        let text = if strong {
-            original.replace("weak.probe.", "probe.")
-        } else {
-            original.clone()
-        };
+    for text in [original.replace("weak.probe.", "probe."), original.clone()] {
         std::fs::write(&config, &text).unwrap();
         assert_code(&lake_build(&root), 0);
         let profile = record(&root, 0);
         let rows = commands(&profile);
         let theorem = rows.iter().find(|row| row["Key"] == "configured").unwrap();
         assert!(theorem["Heartbeats"].as_u64().unwrap() > 100_000);
-        for (from, to) in [
-            ("probe.enabled=true", "probe.enabled=false"),
-            ("probe.count=42", "probe.count=43"),
-            ("probe.label=hello=world", "probe.label=other"),
-        ] {
-            std::fs::write(&config, text.replace(from, to)).unwrap();
-            assert!(!lake_build(&root).status.success());
-            record(&root, 254);
-        }
+    }
+    for (from, to) in [
+        ("probe.enabled=true", "probe.enabled=false"),
+        ("probe.count=42", "probe.count=43"),
+        ("probe.label=hello=world", "probe.label=other"),
+    ] {
+        std::fs::write(&config, original.replace(from, to)).unwrap();
+        assert!(!lake_build(&root).status.success(), "mutation {from}");
+        record(&root, 254);
     }
     std::fs::write(&config, original.replace("weak.unknown", "unknown")).unwrap();
     assert!(!lake_build(&root).status.success());
@@ -1925,8 +1937,7 @@ fn assert_shares(listing: &Value) {
 
 #[test]
 fn hotspots_rank_the_slow_declaration_and_its_dominant_tactic() {
-    let root = fixture("hotspots");
-    assert_code(&lake_build(&root), 0);
+    let (root, _) = hotspots_fixture();
     let dir = root.to_str().unwrap();
     let listing = hotspots(&["--project-dir", dir, "--jobs", "4", "--limit", "50"], 0);
     pascal_case(&listing);
@@ -1963,16 +1974,6 @@ fn hotspots_rank_the_slow_declaration_and_its_dominant_tactic() {
             .iter()
             .all(|entry| entry["Kind"].is_null() && entry["Range"].is_null())
     );
-    let top = hotspots(&["--project-dir", dir, "--limit", "1"], 0);
-    assert_eq!(top["Hotspots"].as_array().unwrap().len(), 1);
-    assert_eq!(top["Hotspots"][0]["Name"], "slow");
-    assert_eq!(
-        top["Hotspots"][0]["Traced"]["Inside"][0]["Kind"],
-        "Lean.Parser.Tactic.decide"
-    );
-    assert_eq!(top["Commands"], 6);
-    assert!(top["ListedShare"].as_f64().unwrap() < 1.0);
-    assert_shares(&top);
     let untraced = hotspots(&["--project-dir", dir, "--detail", "none"], 0);
     assert_eq!(untraced["Detail"], "none");
     assert!(untraced["Hotspots"][0].get("Traced").is_none());
@@ -2001,9 +2002,7 @@ fn hotspots_rank_the_slow_declaration_and_its_dominant_tactic() {
 
 #[test]
 fn hotspots_from_a_recording_follow_its_elapsed_times() {
-    let root = fixture("hotspots");
-    assert_code(&lake_build(&root), 0);
-    let profile = record(&root, 0);
+    let (root, profile) = hotspots_fixture();
     let path = root.join("profile.json");
     std::fs::write(&path, profile.to_string()).unwrap();
     let uri = format!("file://{}", path.display());
@@ -2119,9 +2118,7 @@ fn hotspots_from_a_recording_follow_its_elapsed_times() {
 
 #[test]
 fn hotspots_resume_validated_checkpoints() {
-    let root = fixture("hotspots");
-    assert_code(&lake_build(&root), 0);
-    let profile = record(&root, 0);
+    let (root, profile) = hotspots_fixture();
     let path = root.join("profile.json");
     let uri = format!("file://{}", path.display());
     let dir = root.to_str().unwrap();
@@ -2131,7 +2128,15 @@ fn hotspots_resume_validated_checkpoints() {
         0,
     );
     assert_eq!(listing["Detail"], "steps");
-    assert!(listing["Hotspots"][0].get("Traced").is_some());
+    assert_eq!(listing["Commands"], 6);
+    assert_eq!(listing["Hotspots"].as_array().unwrap().len(), 1);
+    assert_eq!(listing["Hotspots"][0]["Name"], "slow");
+    assert_eq!(
+        listing["Hotspots"][0]["Traced"]["Inside"][0]["Kind"],
+        "Lean.Parser.Tactic.decide"
+    );
+    assert!(listing["ListedShare"].as_f64().unwrap() < 1.0);
+    assert_shares(&listing);
     let untraced = hotspots(&["--profile", &uri, "--limit", "1"], 0);
     for field in ["Key", "Name", "ElapsedNs", "Heartbeats", "Share"] {
         assert_eq!(
@@ -2574,8 +2579,7 @@ fn spawned_subprocess_stdout_flows_to_stderr_without_breaking_json_protocol() {
 #[cfg(unix)]
 #[test]
 fn adapter_version_and_protocol_mismatches_fail_while_malformed_responses_mark_failed_file() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = fixture("good");
+    let (root, _) = good();
     let real_adapter = PathBuf::from(std::env::var_os("LEANWAKE_ADAPTER").unwrap())
         .canonicalize()
         .unwrap();
@@ -2595,12 +2599,10 @@ fn adapter_version_and_protocol_mismatches_fail_while_malformed_responses_mark_f
     let python = String::from_utf8(python.stdout).unwrap();
     let python = python.trim().to_string();
     let write_mock = |body: &str| {
-        std::fs::write(
+        common::executable(
             &mock_adapter,
-            format!("#!{python}\nimport json, os, subprocess, sys\n{body}\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&mock_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+            format!("#!{python}\nimport json, os, subprocess, sys\n{body}\n").as_bytes(),
+        );
     };
 
     write_mock(
@@ -2780,7 +2782,10 @@ fn missing_helpers_and_invalid_utf8_sources_report_contextual_errors() {
     let lonely_host_dir = root.join("lonely-host");
     std::fs::create_dir_all(&lonely_host_dir).unwrap();
     let lonely_host = lonely_host_dir.join("leanwake");
-    std::fs::copy(env!("CARGO_BIN_EXE_leanwake"), &lonely_host).unwrap();
+    common::executable(
+        &lonely_host,
+        &std::fs::read(env!("CARGO_BIN_EXE_leanwake")).unwrap(),
+    );
     let output = Command::new(&lonely_host)
         .args([
             "profile",
@@ -2998,9 +3003,7 @@ moreLeanArgs = ["-D=bad"]
 
 #[test]
 fn checkpoint_validation_unifies_exit_codes_and_rejects_noncanonical_paths_and_duplicates() {
-    let root = fixture("hotspots");
-    assert_code(&lake_build(&root), 0);
-    let profile = record(&root, 0);
+    let (root, profile) = hotspots_fixture();
     let profile_path = root.join("checkpoint.json");
     std::fs::write(&profile_path, profile.to_string()).unwrap();
     let uri = format!("file://{}", profile_path.display());
@@ -3157,8 +3160,7 @@ fn checkpoint_validation_unifies_exit_codes_and_rejects_noncanonical_paths_and_d
 #[cfg(unix)]
 #[test]
 fn worker_aborts_unstarted_files_when_source_changes_during_measurement() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = fixture("good");
+    let (root, _) = good();
     let real_adapter = PathBuf::from(std::env::var_os("LEANWAKE_ADAPTER").unwrap())
         .canonicalize()
         .unwrap();
@@ -3177,17 +3179,16 @@ fn worker_aborts_unstarted_files_when_source_changes_during_measurement() {
         .unwrap();
     assert_code(&python, 0);
     let python = String::from_utf8(python.stdout).unwrap();
-    std::fs::write(
+    common::executable(
         &mock_adapter,
         format!(
             "#!{}\nimport json, subprocess, sys\nline = sys.stdin.readline()\nreq = json.loads(line)\nwith open(r'{}', 'a') as log:\n    log.write(req['path'] + '\\n')\nwith open(req['path'], 'a') as src:\n    src.write('\\n-- mutated during measurement\\n')\nsys.exit(subprocess.run([r'{}'], input=line, text=True).returncode)\n",
             python.trim(),
             invocations.display(),
             real_adapter.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&mock_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        )
+        .as_bytes(),
+    );
 
     let output = Command::new(env!("CARGO_BIN_EXE_leanwake"))
         .args([

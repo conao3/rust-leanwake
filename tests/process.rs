@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod common;
+
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -265,7 +267,6 @@ fn completed_and_failed_lake_builds_stop_background_descendants() {
 
 #[test]
 fn input_write_errors_stop_descendants_before_joining_readers() {
-    use std::os::unix::fs::PermissionsExt;
     let root = project("def dependency : Nat := 1\n");
     std::fs::write(root.join("Probe.lean"), "def value : Nat := 1\n").unwrap();
     let config = root.join("lakefile.toml");
@@ -284,15 +285,14 @@ fn input_write_errors_stop_descendants_before_joining_readers() {
         .unwrap();
     assert!(shell.status.success());
     let adapter = root.join("adapter");
-    std::fs::write(
+    common::executable(
         &adapter,
         format!(
             "#!{}\nsleep 3600 </dev/null &\necho $! > descendant.pid\nexit 0\n",
             String::from_utf8(shell.stdout).unwrap().trim()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        )
+        .as_bytes(),
+    );
     let native = PathBuf::from(std::env::var_os("LEANWAKE_ADAPTER").unwrap())
         .canonicalize()
         .unwrap();
