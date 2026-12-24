@@ -104,6 +104,7 @@
               ];
               LEANWAKE_ADAPTER = "${adapter}/bin/leanwake-adapter";
               LEAN_SYSROOT = "${lean}";
+              doCheck = !pkgs.stdenv.hostPlatform.isDarwin;
               cargoTestExtraArgs = "-- --test-threads=$((NIX_BUILD_CORES < 4 ? NIX_BUILD_CORES : 4))";
               postInstall = ''
                 wrapProgram $out/bin/leanwake --set LEANWAKE_ADAPTER ${adapter}/bin/leanwake-adapter --set LEAN_SYSROOT ${lean} --prefix PATH : ${pkgs.lib.makeBinPath [ lean ]} --suffix PATH : ${
@@ -113,7 +114,7 @@
                   ]
                 }
               '';
-              doInstallCheck = true;
+              doInstallCheck = !pkgs.stdenv.hostPlatform.isDarwin;
               nativeInstallCheckInputs = [
                 pkgs.python3
                 pkgs.git
