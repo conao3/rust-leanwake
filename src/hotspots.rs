@@ -1,4 +1,4 @@
-use crate::cli::{Hotspots, Output, Record, STEP_THRESHOLD_NS};
+use crate::cli::{Hotspots, Output, Record, STEP_THRESHOLD_NS, default_jobs};
 use crate::error::{Error, Result};
 use crate::model::{Command, Detail, File, Profile, Range, Step};
 use crate::project::{self, Targets};
@@ -12,7 +12,9 @@ const TACTIC: &str = "Leanwake.tactic";
 const TRACED_THRESHOLD_NS: u64 = 1_000_000;
 const RIGHT_ALIGNED: [usize; 3] = [0, 1, 4];
 
-const SEQUENCES: [&str; 3] = [
+const WRAPPERS: [&str; 5] = [
+    "Lean.Parser.Tactic.focus",
+    "Lean.Parser.Tactic.paren",
     "Lean.Parser.Tactic.tacticSeq",
     "Lean.Parser.Tactic.tacticSeq1Indented",
     "Lean.Parser.Tactic.tacticSeqBracketed",
@@ -152,7 +154,7 @@ fn inside(steps: &[Step], total: u64) -> Vec<Inside> {
                         && !node
                             .kind
                             .as_deref()
-                            .is_some_and(|kind| SEQUENCES.contains(&kind))
+                            .is_some_and(|kind| WRAPPERS.contains(&kind))
                 })
                 .unwrap_or(&step)
                 .kind
@@ -165,43 +167,44 @@ fn inside(steps: &[Step], total: u64) -> Vec<Inside> {
             entry.2 = entry.2.saturating_add(step.elapsed_ns);
         }
     }
-    let mut entries: Vec<Inside> = if groups.is_empty() {
-        let mut classes: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-        for (step, _) in &nodes {
-            let children = step
-                .children
-                .iter()
-                .fold(0u64, |acc, child| acc.saturating_add(child.elapsed_ns));
-            let entry = classes.entry(&step.class).or_default();
-            entry.0 = entry.0.saturating_add(1);
-            entry.1 = entry
-                .1
-                .saturating_add(step.elapsed_ns.saturating_sub(children));
+    let mut classes: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for (index, (step, _)) in nodes.iter().enumerate() {
+        if covered[index] {
+            continue;
         }
-        classes
-            .into_iter()
-            .map(|(class, (count, elapsed_ns))| Inside {
-                class: class.into(),
-                kind: None,
-                range: None,
-                count,
-                elapsed_ns,
-                share: share(elapsed_ns, total),
-            })
-            .collect()
-    } else {
-        groups
-            .into_iter()
-            .map(|((kind, _), (range, count, elapsed_ns))| Inside {
-                class: TACTIC.into(),
-                kind: Some(kind),
-                range: Some(range),
-                count,
-                elapsed_ns,
-                share: share(elapsed_ns, total),
-            })
-            .collect()
-    };
+        let children = step
+            .children
+            .iter()
+            .fold(0u64, |acc, child| acc.saturating_add(child.elapsed_ns));
+        let entry = classes.entry(&step.class).or_default();
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = entry
+            .1
+            .saturating_add(step.elapsed_ns.saturating_sub(children));
+    }
+    let mut entries: Vec<Inside> = groups
+        .into_iter()
+        .map(|((kind, _), (range, count, elapsed_ns))| Inside {
+            class: TACTIC.into(),
+            kind: Some(kind),
+            range: Some(range),
+            count,
+            elapsed_ns,
+            share: share(elapsed_ns, total),
+        })
+        .chain(
+            classes
+                .into_iter()
+                .map(|(class, (count, elapsed_ns))| Inside {
+                    class: class.into(),
+                    kind: None,
+                    range: None,
+                    count,
+                    elapsed_ns,
+                    share: share(elapsed_ns, total),
+                }),
+        )
+        .collect();
     entries.sort_by(|a, b| {
         b.elapsed_ns
             .cmp(&a.elapsed_ns)
@@ -227,13 +230,6 @@ fn short_kind(kind: &str) -> &str {
     kind.rsplit('.').next().unwrap_or(kind)
 }
 
-fn format_range(range: &Range) -> String {
-    format!(
-        "{}:{}-{}:{}",
-        range.start.line, range.start.column, range.end.line, range.end.column
-    )
-}
-
 fn percent(share: f64) -> String {
     format!("{:.1}%", share * 100.0)
 }
@@ -250,12 +246,27 @@ fn count(n: usize, noun: &str) -> String {
     }
 }
 
+fn display_name(name: &str) -> &str {
+    name.strip_prefix("_private.")
+        .and_then(|rest| rest.split_once(".0."))
+        .map_or(name, |(_, user_name)| user_name)
+}
+
+fn describe_traced(traced: &Traced) -> String {
+    let largest = traced.inside.first().map_or_else(|| "-".into(), describe);
+    if traced.has_errors {
+        format!("{largest} (incomplete)")
+    } else {
+        largest
+    }
+}
+
 fn describe(entry: &Inside) -> String {
     match (&entry.kind, &entry.range) {
         (Some(kind), Some(range)) => format!(
             "{} {} x{} {}",
             short_kind(kind),
-            format_range(range),
+            range.display(),
             entry.count,
             percent(entry.share)
         ),
@@ -270,9 +281,11 @@ fn emit(listing: &Listing, output: Output) -> Result<()> {
         return Ok(());
     }
     let steps = listing.detail == Detail::Steps;
-    let table = matches!(output, Output::Table);
-    let mut rows = Vec::new();
-    if table {
+    let mut header = vec!["Seconds", "Share", "Location", "Declaration", "Heartbeats"];
+    if steps {
+        header.push("Inside");
+    }
+    if matches!(output, Output::Table) {
         writeln!(
             stdout,
             "{} s in {} and {}; the {} listed take {}",
@@ -282,12 +295,8 @@ fn emit(listing: &Listing, output: Output) -> Result<()> {
             listing.hotspots.len(),
             percent(listing.listed_share)
         )?;
-        let mut header = vec!["Seconds", "Share", "Location", "Declaration", "Heartbeats"];
-        if steps {
-            header.push("Inside");
-        }
-        rows.push(header.into_iter().map(String::from).collect::<Vec<_>>());
     }
+    let mut rows = Vec::new();
     for hotspot in &listing.hotspots {
         let mut fields = vec![
             seconds(hotspot.elapsed_ns),
@@ -301,45 +310,12 @@ fn emit(listing: &Listing, output: Output) -> Result<()> {
                 hotspot
                     .traced
                     .as_ref()
-                    .and_then(|traced| traced.inside.first())
-                    .map_or_else(|| "-".into(), describe),
+                    .map_or_else(|| "-".into(), describe_traced),
             );
         }
         rows.push(fields);
     }
-    if !table {
-        for row in &rows {
-            writeln!(stdout, "{}", row.join("\t"))?;
-        }
-        return Ok(());
-    }
-    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let widths: Vec<usize> = (0..columns)
-        .map(|column| {
-            rows.iter()
-                .filter_map(|row| row.get(column))
-                .map(|cell| cell.chars().count())
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    for row in &rows {
-        let last = row.len() - 1;
-        let cells: Vec<String> = row
-            .iter()
-            .enumerate()
-            .map(|(column, cell)| {
-                if RIGHT_ALIGNED.contains(&column) {
-                    format!("{cell:>width$}", width = widths[column])
-                } else if column == last {
-                    cell.clone()
-                } else {
-                    format!("{cell:<width$}", width = widths[column])
-                }
-            })
-            .collect();
-        writeln!(stdout, "{}", cells.join("  "))?;
-    }
+    crate::table::write(&mut stdout, output, &header, &rows, &RIGHT_ALIGNED)?;
     Ok(())
 }
 
@@ -365,7 +341,8 @@ fn trace(
         project_dir: project_dir.to_path_buf(),
         paths: targets.keys().map(PathBuf::from).collect(),
         output_file: None,
-        jobs: options.jobs.unwrap_or(1),
+        jobs: options.jobs.unwrap_or_else(default_jobs),
+        file_timeout_seconds: options.file_timeout_seconds,
         detail: Detail::Steps,
         step_threshold_ns: TRACED_THRESHOLD_NS,
         capture_threshold_ms: TRACED_THRESHOLD_NS / 1_000_000,
@@ -464,7 +441,8 @@ pub fn run(options: Hotspots, output: Output) -> Result<u8> {
                 project_dir: project_dir.clone(),
                 paths: options.paths.clone(),
                 output_file: None,
-                jobs: options.jobs.unwrap_or(1),
+                jobs: options.jobs.unwrap_or_else(default_jobs),
+                file_timeout_seconds: options.file_timeout_seconds,
                 detail: Detail::None,
                 step_threshold_ns: STEP_THRESHOLD_NS,
                 capture_threshold_ms: 0,
@@ -480,9 +458,12 @@ pub fn run(options: Hotspots, output: Output) -> Result<u8> {
                     "--detail steps measures the project again; use --project-dir",
                 ));
             }
-            if (project_dir.is_none() && options.jobs.is_some()) || !options.paths.is_empty() {
+            if project_dir.is_none()
+                && (options.jobs.is_some() || options.file_timeout_seconds.is_some())
+                || !options.paths.is_empty()
+            {
                 return Err(Error::parameter(
-                    "--jobs and --paths apply to --project-dir",
+                    "--jobs, --file-timeout-seconds and --paths apply to --project-dir",
                 ));
             }
             let profile = crate::model::read(input, "--profile")?;
@@ -536,8 +517,8 @@ pub fn run(options: Hotspots, output: Output) -> Result<u8> {
             name: command
                 .names
                 .first()
-                .cloned()
-                .unwrap_or_else(|| command.kind.clone()),
+                .map_or(command.kind.as_str(), |name| display_name(name))
+                .to_owned(),
             kind: command.kind.clone(),
             range: command.range.clone(),
             elapsed_ns: command.elapsed_ns,
@@ -721,13 +702,102 @@ mod tests {
             ],
         )];
         let grouped = inside(&multi, 1_000);
-        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped[2].class, TACTIC);
+        assert_eq!(grouped[2].kind, None);
+        assert_eq!(grouped[2].elapsed_ns, 50);
         assert_eq!(grouped[0].kind.as_deref(), Some("Lean.Parser.Tactic.simp"));
         assert_eq!(grouped[0].count, 2);
         assert_eq!(grouped[0].elapsed_ns, 450);
         assert_eq!(grouped[1].kind.as_deref(), Some("Lean.Parser.Tactic.omega"));
         assert_eq!(grouped[1].count, 1);
         assert_eq!(grouped[1].elapsed_ns, 400);
+    }
+
+    #[test]
+    fn inside_reports_uncovered_self_time_next_to_small_tactics() {
+        let range = span(3, 4, 3, 12);
+        let tree = vec![trace_node(
+            "Elab.command",
+            1_000,
+            vec![
+                trace_node(
+                    "Meta.whnf",
+                    900,
+                    vec![tactic(
+                        Some("Lean.Parser.Tactic.simp"),
+                        Some(range),
+                        10,
+                        vec![trace_node("Meta.synthInstance", 5, vec![])],
+                    )],
+                ),
+                trace_node("addDecl", 60, vec![]),
+            ],
+        )];
+        let entries = inside(&tree, 1_000);
+        let summary: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.class.as_str(),
+                    entry.kind.as_deref(),
+                    entry.elapsed_ns,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("Meta.whnf", None, 890),
+                ("addDecl", None, 60),
+                ("Elab.command", None, 40),
+                (TACTIC, Some("Lean.Parser.Tactic.simp"), 10),
+            ]
+        );
+        assert_eq!(
+            entries.iter().map(|entry| entry.elapsed_ns).sum::<u64>(),
+            1_000
+        );
+    }
+
+    #[test]
+    fn inside_names_the_tactic_below_parentheses_and_focus() {
+        let range = span(5, 2, 5, 16);
+        for wrapper in ["Lean.Parser.Tactic.paren", "Lean.Parser.Tactic.focus"] {
+            let tree = vec![tactic(
+                Some(wrapper),
+                Some(range.clone()),
+                100,
+                vec![tactic(
+                    Some("Lean.Parser.Tactic.omega"),
+                    Some(range.clone()),
+                    90,
+                    vec![],
+                )],
+            )];
+            let entries = inside(&tree, 100);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].kind.as_deref(), Some("Lean.Parser.Tactic.omega"));
+            assert_eq!(entries[0].elapsed_ns, 100);
+        }
+    }
+
+    #[test]
+    fn display_names_drop_private_prefixes_and_mark_incomplete_breakdowns() {
+        assert_eq!(display_name("_private.Hot.Slow.0.Hot.helper"), "Hot.helper");
+        assert_eq!(display_name("Hot.helper"), "Hot.helper");
+        assert_eq!(display_name("_private.Hot"), "_private.Hot");
+        let mut traced = Traced {
+            elapsed_ns: 100,
+            has_errors: true,
+            inside: inside(&[trace_node("addDecl", 100, vec![])], 100),
+        };
+        assert_eq!(describe_traced(&traced), "addDecl x1 100.0% (incomplete)");
+        traced.has_errors = false;
+        assert_eq!(describe_traced(&traced), "addDecl x1 100.0%");
+        traced.has_errors = true;
+        traced.inside.clear();
+        assert_eq!(describe_traced(&traced), "- (incomplete)");
     }
 
     #[test]

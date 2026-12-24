@@ -3,7 +3,8 @@
 Use Rust edition 2024, clap derive, serde, flake-parts and treefmt-nix. Lean and
 Lake are fixed to 4.35.0. Keep code, tests and documentation in English. Write
 code without comments, trailing spaces or alignment padding. End files with a
-newline. Environment variables used by the host are required inputs.
+newline. `LEANWAKE_ADAPTER` is a required input. The host resolves an unset
+`LEAN_SYSROOT` with `lean --print-prefix` and passes it to the native helpers.
 
 Run `nix develop --command make check` and
 `nix build --option cores 4 --max-jobs 1`. Run `nix fmt`, inspect the staged diff
@@ -15,11 +16,13 @@ that untracked local files are excluded. Limit local builds and benchmarks to at
 Enable the repository's pre-commit check with `git config core.hooksPath .githooks`.
 The hook runs `nix develop --command make check`. CI runs `nix flake check
 --no-build` and `nix develop --command make check` on pushes to master and pull
-requests. Keep action version tags in
+requests. A separate job runs `make audit` when `src/rules.rs`, `audit/`, `.leanfran/`
+or `leanfran.manifest.json` changes, and a macOS job runs `nix build`. Keep action version tags in
 `.github/workflows/ci.yml` and update their commits through `gh actions-lock
 --no-interactive`; verify with `gh actions-lock --verify` and commit the workflow
 and `actions.lock` together. Dependabot groups weekly minor and patch updates
-for Cargo and GitHub Actions.
+for Cargo and GitHub Actions through `.github/dependabot.yml`. The `leanfran` crates
+are excluded because they must match the `leanfran` flake input.
 
 ## Responsibilities
 
@@ -31,6 +34,7 @@ for Cargo and GitHub Actions.
 - `src/json_io.rs`: stack-growing JSON decoding and serialization for deep traces.
 - `src/hotspots.rs`: the untraced ranking, the traced pass for listed declarations, the tactic breakdown and its output.
 - `src/main.rs`: exit codes, command and file listings, and output formats.
+- `src/table.rs`: headerless tab-separated text and aligned tables for every listing.
 - `src/steps.rs`: command selection, trace flattening, sorting and step output.
 - `src/compare.rs`: profile validation, grouping by path and key, metadata lookup, sorting and output.
 - `src/rules.rs`: embedded Lean comparison definitions and proofs.
@@ -50,7 +54,7 @@ for Cargo and GitHub Actions.
 The Rust host owns I/O and orchestration. Native Lean owns compiler state and
 measurement. The embedded Lean core owns classification, matching by `(Path, Key)`,
 summary counts and heartbeat totals, and regression failure. Rust calls the generated
-`match_files`, `summarize` and `failed` functions in the comparison path.
+`match_files`, `summarize`, `added_over` and `gate_failed` functions in the comparison path.
 Native runtime objects stay inside the adapter process; the boundary uses JSON.
 
 ## Lake 4.35.0 discovery
@@ -75,11 +79,16 @@ lake -J query +Sample.Basic:setup
 The host expands `:defaultModules` with `:transImports`, queries each `:lean`
 path, and checks every lexical path component before canonicalization. Keep
 source files in the project outside hidden paths and symbolic links, including
-symbolic link ancestors, using the same selection function as explicit paths. This
+symbolic link ancestors, using the same selection function as explicit paths. Print one
+standard error line for each `--paths` argument skipped by this rule. This
 handles executable roots, library globs and source directories through Lake.
 `:setup` builds imports, plugins and other module dependencies before returning
 `ModuleSetup`. Preparation is serial to avoid concurrent Lake writers. Adapter
-processes then run with at most `--jobs` files in parallel.
+processes then run with at most `--jobs` files in parallel, by default the available
+CPUs up to 4. With `--file-timeout-seconds`, the host closes the lifetime channel of an
+adapter that exceeds the limit and records its file as failed. An adapter that exits
+without reading its request also yields a failed file. Progress lines go to standard
+error only when it is a terminal.
 
 `lake setup-file Sample/Basic.lean` returned the same setup JSON for this basic
 fixture. Its implementation uses `Module.serverOptions`, however, whereas
@@ -128,7 +137,8 @@ traced commands and stops after the last one. A per-command mode stored in an
 options. The host matches traced rows by path and start position, verifies source
 hashes, rejects a different `Key` on error-free commands, and groups the innermost
 tactic nodes with a range by kind and range. In a chain of nodes with one range it reports the outermost kind that is not
-a tactic sequence. Without tactic nodes it reports the self time of trace classes.
+a tactic sequence, `paren` or `focus`. Nodes outside these tactics are reported as self
+time by trace class, so a declaration with small tactics still shows its dominant cost.
 Shares inside a declaration are relative to its traced `ElapsedNs`.
 
 With both `--profile` and `--project-dir`, validate synchronous detail-none conditions,
@@ -280,7 +290,13 @@ The proofs checked in `make check` include:
   conservation across the grouped input lists.
 - `summary_acc_regressed`: the fold preserves the initial regression count.
 - `summary_regressed`: the regression count equals the number of regressed rows.
-- `failure_iff_regression`: failure holds exactly when a regressed row exists.
+- `failure_iff_regression`: `failed` holds exactly when a regressed row exists.
+- `exceedsAdded_iff`: a row exceeds the added threshold iff it is added, a threshold is
+  given, and its head heartbeats are strictly greater.
+- `addedOver_none`: without a threshold no row counts as exceeding it.
+- `addedOver_monotone`: raising the threshold cannot increase the count.
+- `gate_iff`: the comparison fails exactly when a regressed row exists or an added row
+  exceeds the threshold.
 - `summary_acc_counts`: the fold adds improved, unchanged, added and removed row
   counts to the corresponding initial counts.
 - `summary_counts`: improved, unchanged, added and removed counts equal the
@@ -292,10 +308,10 @@ The proofs checked in `make check` include:
 
 `audit/` is a separate Lake package requiring `.leanfran/rust/workspace/` and leanassay at
 `da091b2d76c449ecb2894de1e7f9650c5a2edb0f`. `Audit/Core.lean` audits the generated
-entry points (`matchFiles`, `summarize` and `failed`) together with their helper
-functions (`grows`, `classify`, `sameKey`, `takeMatch`, `matchRow`, `matchEntries`
-and `addRow`). Local `Inhabited` instances and a compact `Arbitrary core.Entry`
-generator supply default-result mutations and key collisions.
+entry points (`matchFiles`, `summarize`, `addedOver` and `gateFailed`) together with
+their helper functions (`grows`, `classify`, `sameKey`, `takeMatch`, `matchRow`,
+`matchEntries`, `addRow`, `exceedsAdded` and `failed`). Local `Inhabited` instances
+and a compact `Arbitrary core.Entry` generator supply default-result mutations and key collisions.
 
 | Functions | Mutants | Killed | Holes | Untested | Equivalent | Timed out | Stillborn |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -303,21 +319,22 @@ generator supply default-result mutations and key collisions.
 | `sameKey`, `takeMatch`, `matchRow`, `matchEntries` | 19 | 14 | 0 | 0 | 0 | 0 | 5 |
 | `matchFiles` | 2 | 2 | 0 | 0 | 0 | 0 | 0 |
 | `addRow`, `summarize`, `failed` | 43 | 42 | 0 | 0 | 0 | 0 | 1 |
+| `exceedsAdded`, `addedOver`, `gateFailed` | 20 | 17 | 0 | 0 | 0 | 0 | 3 |
 
-`make audit` (`lake -d audit build --wfail`) runs on the developer's machine after a
-change to a generated function or a theorem. It rejects a missing theorem, zero killed mutations,
+`make audit` (`lake -d audit build --wfail`) runs after a change to a generated function
+or a theorem, locally and in CI. It rejects a missing theorem, zero killed mutations,
 holes, and possibly vacuous hypotheses. Each generated function added to the Rust
 call path gets a useful theorem and an `#assay` line in the same change. The audit
 mutates the named function's body; the helper definitions keep their original
 bodies. Equivalent means equal outputs on the sampled inputs, with the default
 sample size bounded by 30. The `matchFiles` audit allows 120 seconds per baseline
 clause or mutant for nested list inputs. The audit complements the kernel-checked proofs and
-the five logical mutations below.
+the six logical mutations below.
 
 The helper lemmas are checked with these theorems. The axiom audit permits only
-Lean's standard `propext`, `Classical.choice` and `Quot.sound`. Five deliberately
+Lean's standard `propext`, `Classical.choice` and `Quot.sound`. Six deliberately
 broken definitions (classification, file conservation, key matching, row
-classification and summary accumulation) must each compile when theorems are
+classification, added gate and summary accumulation) must each compile when theorems are
 stripped and fail proof checking with theorems on every `make check`, and 120
 fixed-seed differential cases compare Lean execution against `compare-profiles`.
 The 100,000-command integration test reverses
@@ -343,7 +360,9 @@ only to `buildPackage`.
 
 Every profile reader rejects a `SchemaVersion` other than 2 before decoding the rest,
 asking to record again. Comparison validation checks `Toolchain` and `Conditions`
-before classification and prints both values for every differing field. Reject errored
+before classification and prints both values for every differing field. A differing
+`Tool.Version` only prints a warning. A failed comparison exits with 253; 254 remains
+for project, source and profile errors. Reject errored
 files, errored commands and duplicate pairs on either side. The supported profile
 schema and conditions are version 2, synchronous elaboration, and detail `none`
 or `steps`. Every command in a steps profile must have `Steps`; commands in a

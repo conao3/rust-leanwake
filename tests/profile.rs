@@ -507,6 +507,14 @@ fn explicit_paths_skip_hidden_files_and_symlinks_and_support_external_modules() 
         "scratch/One.lean",
     ]);
     assert_code(&out, 0);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr
+            .matches("skipped because it is a hidden path")
+            .count(),
+        1
+    );
+    assert!(!stderr.contains("symbolic link"), "{stderr}");
     let profile: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(profile["Files"].as_array().unwrap().len(), 1);
     #[cfg(unix)]
@@ -521,6 +529,7 @@ fn explicit_paths_skip_hidden_files_and_symlinks_and_support_external_modules() 
             "linked/One.lean",
         ]);
         assert_code(&out, 252);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("symbolic link"));
     }
     let out = cli(&[
         "profile",
@@ -567,7 +576,7 @@ fn stdin_profiles_and_file_parameters_work() {
     assert_code(&out, 0);
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        "ElapsedNs\tHeartbeats\tPath\tKey\tHasErrors\n"
+        "ElapsedNs  Heartbeats  Path  Key  HasErrors\n"
     );
 }
 
@@ -856,8 +865,14 @@ fn command_and_file_filters_apply_before_limit_and_use_inclusive_costs() {
         let output = list("list-commands", &options);
         assert_code(&output, 0);
         let text = String::from_utf8(output.stdout).unwrap();
-        assert!(text.ends_with("2000000\t20\tBoundary.lean\tboundary\tfalse\n"));
-        assert_eq!(text.lines().count(), if format == "table" { 2 } else { 1 });
+        assert_eq!(
+            text,
+            if format == "table" {
+                "ElapsedNs  Heartbeats  Path           Key       HasErrors\n  2000000          20  Boundary.lean  boundary  false\n"
+            } else {
+                "2000000\t20\tBoundary.lean\tboundary\tfalse\n"
+            }
+        );
     }
     let output = list("list-files", &["--min-ms", "18446744073709551615"]);
     assert_code(&output, 0);
@@ -942,12 +957,12 @@ fn large_comparisons_match_by_file_and_key_without_losing_entries() {
     head["Files"][0]["Commands"][0]["Heartbeats"] = json!(120_000);
     head["Files"][1]["Commands"][0]["Heartbeats"] = json!(80_000);
     head["Files"][2]["Commands"][0]["Key"] = json!("renamed");
-    let result = comparison(&base, &head, &[], 254);
+    let result = comparison(&base, &head, &[], 253);
     assert_eq!(
         result["Summary"],
         json!({
             "Regressed": 1, "Improved": 1, "Unchanged": 99_997,
-            "Added": 1, "Removed": 1,
+            "Added": 1, "Removed": 1, "AddedOverThreshold": 0,
             "BaseHeartbeats": 10_000_000_000u64,
             "HeadHeartbeats": 10_000_000_000u64,
         })
@@ -982,18 +997,19 @@ fn comparisons_classify_every_identity_and_sort_regressions() {
         ("A.lean", "same", 105_000),
     ]);
     head["Files"][3]["Commands"][0]["Range"]["Start"]["Line"] = json!(25);
-    let result = comparison(&base, &head, &[], 254);
+    let result = comparison(&base, &head, &[], 253);
     assert_eq!(
         result["Summary"],
         json!({
             "Regressed": 2, "Improved": 1, "Unchanged": 1, "Added": 1, "Removed": 1,
-            "BaseHeartbeats": 600030, "HeadHeartbeats": 425040,
+            "AddedOverThreshold": 0, "BaseHeartbeats": 600030, "HeadHeartbeats": 425040,
         })
     );
     assert_eq!(
         result["Thresholds"],
         json!({
             "AbsoluteThresholdHeartbeats": 1000, "RelativeThresholdPercent": 1,
+            "AddedThresholdHeartbeats": null,
         })
     );
     let rows = result["Commands"].as_array().unwrap();
@@ -1011,18 +1027,26 @@ fn comparisons_classify_every_identity_and_sort_regressions() {
     assert_eq!(rows[4]["Status"], "removed");
     assert_eq!(rows[4]["HeadHeartbeats"], Value::Null);
     assert_eq!(rows[4]["DeltaHeartbeats"], -20);
-    let reverse = comparison(&head, &base, &[], 254);
+    let reverse = comparison(&head, &base, &[], 253);
     assert_eq!(reverse["Summary"]["Regressed"], 1);
     assert_eq!(reverse["Summary"]["Improved"], 2);
     for format in ["text", "table"] {
         let output = compare(&base, &head, &["--output", format]);
-        assert_code(&output, 254);
+        assert_code(&output, 253);
         let text = String::from_utf8(output.stdout).unwrap();
-        assert!(text.contains("Regressed: 2"));
-        assert!(
-            text.contains("Status\tBaseHeartbeats\tHeadHeartbeats\tDeltaHeartbeats\tPath\tKey")
-        );
-        assert!(text.contains("regressed\t200000\t220000\t20000\tB.lean\tsame"));
+        let first = text.lines().find(|line| line.starts_with("regressed"));
+        if format == "table" {
+            assert!(text.starts_with("Regressed: 2"), "{text}");
+            assert!(text.contains("\nStatus     BaseHeartbeats  HeadHeartbeats"));
+            assert!(!text.contains('\t'));
+            assert!(first.unwrap().ends_with("B.lean  same"), "{text}");
+        } else {
+            assert_eq!(text.lines().count(), 5, "{text}");
+            assert_eq!(
+                text.lines().next(),
+                Some("regressed\t200000\t220000\t20000\tB.lean\tsame")
+            );
+        }
     }
 }
 
@@ -1055,7 +1079,7 @@ fn threshold_boundaries_are_strict_and_use_exact_natural_arithmetic() {
                 "--relative-threshold-percent",
                 &relative.to_string(),
             ],
-            if expected == "regressed" { 254 } else { 0 },
+            if expected == "regressed" { 253 } else { 0 },
         );
         if expected == "unchanged" {
             assert_eq!(result["Commands"], json!([]));
@@ -1167,7 +1191,7 @@ fn empty_added_removed_and_renamed_commands_do_not_fail() {
         comparison(&empty, &empty, &[], 0)["Summary"],
         json!({
             "Regressed": 0, "Improved": 0, "Unchanged": 0, "Added": 0, "Removed": 0,
-            "BaseHeartbeats": 0, "HeadHeartbeats": 0,
+            "AddedOverThreshold": 0, "BaseHeartbeats": 0, "HeadHeartbeats": 0,
         })
     );
     assert_eq!(comparison(&empty, &head, &[], 0)["Summary"]["Added"], 1);
@@ -1182,6 +1206,124 @@ fn empty_added_removed_and_renamed_commands_do_not_fail() {
 }
 
 #[test]
+fn added_threshold_fails_only_for_costly_added_commands() {
+    let base = synthetic_profile(&[("A.lean", "old", 2000)]);
+    let head = synthetic_profile(&[
+        ("A.lean", "old", 2000),
+        ("A.lean", "small", 500),
+        ("A.lean", "large", 501),
+    ]);
+    let default = comparison(&base, &head, &[], 0);
+    assert_eq!(
+        default["Thresholds"]["AddedThresholdHeartbeats"],
+        Value::Null
+    );
+    assert_eq!(default["Summary"]["AddedOverThreshold"], 0);
+    for (limit, over) in [("0", 2), ("499", 2), ("500", 1), ("501", 0)] {
+        let result = comparison(
+            &base,
+            &head,
+            &["--added-threshold-heartbeats", limit],
+            if over > 0 { 253 } else { 0 },
+        );
+        assert_eq!(result["Summary"]["AddedOverThreshold"], over);
+        assert_eq!(result["Summary"]["Regressed"], 0);
+    }
+    assert_code(
+        &compare(&base, &head, &["--added-threshold-heartbeats", "-1"]),
+        252,
+    );
+    let table = compare(
+        &base,
+        &head,
+        &["--added-threshold-heartbeats", "500", "--output", "table"],
+    );
+    assert_code(&table, 253);
+    assert!(String::from_utf8_lossy(&table.stdout).contains("Added over 500 heartbeats: 1"));
+}
+
+#[test]
+fn differing_tool_versions_warn_without_rejecting_the_comparison() {
+    let base = synthetic_profile(&[("A.lean", "x", 1)]);
+    let same = compare(&base, &base, &[]);
+    assert_code(&same, 0);
+    assert!(same.stderr.is_empty());
+    let mut head = base.clone();
+    head["Tool"]["Version"] = json!("0.0.1");
+    let output = compare(&base, &head, &[]);
+    assert_code(&output, 0);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Tool.Version differs: base=0.2.0, head=0.0.1")
+    );
+}
+
+#[test]
+fn file_timeouts_stop_one_file_and_keep_the_others() {
+    let root = fixture("hotspots");
+    std::fs::write(
+        root.join("Hot/Quick.lean"),
+        "import Lean\nrun_cmd (IO.sleep 3600000 : IO Unit)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Hot/Slow.lean"),
+        "theorem unaffected : True := True.intro\n",
+    )
+    .unwrap();
+    let output = cli(&[
+        "profile",
+        "record-profile",
+        "--project-dir",
+        root.to_str().unwrap(),
+        "--paths",
+        "Hot/Quick.lean",
+        "Hot/Slow.lean",
+        "--file-timeout-seconds",
+        "20",
+    ]);
+    assert_code(&output, 254);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("stopped Hot/Quick.lean after --file-timeout-seconds 20")
+    );
+    let profile: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let files = profile["Files"].as_array().unwrap();
+    assert_eq!(files[0]["HasErrors"], true);
+    assert_eq!(files[0]["Commands"], json!([]));
+    assert_eq!(files[1]["HasErrors"], false);
+    assert_eq!(files[1]["Commands"][0]["Key"], "unaffected");
+}
+
+#[test]
+fn recording_resolves_an_unset_sysroot_and_warns_about_unsaved_profiles() {
+    let root = fixture("hotspots");
+    let record = |format: &str| {
+        Command::new(env!("CARGO_BIN_EXE_leanwake"))
+            .args([
+                "profile",
+                "record-profile",
+                "--project-dir",
+                root.to_str().unwrap(),
+                "--paths",
+                "Hot/Quick.lean",
+                "--output",
+                format,
+            ])
+            .env_remove("LEAN_SYSROOT")
+            .output()
+            .unwrap()
+    };
+    let json = record("json");
+    assert_code(&json, 0);
+    assert!(!String::from_utf8_lossy(&json.stderr).contains("not saved"));
+    let table = record("table");
+    assert_code(&table, 0);
+    assert!(String::from_utf8_lossy(&table.stderr).contains("the profile is not saved"));
+    assert!(String::from_utf8_lossy(&table.stdout).starts_with("Path "));
+}
+
+#[test]
 fn recorded_changes_isolate_the_heavier_theorem_and_track_declarations() {
     let (root, base) = good();
     let path = root.join("Sample/Options.lean");
@@ -1192,7 +1334,7 @@ fn recorded_changes_isolate_the_heavier_theorem_and_track_declarations() {
     )
     .unwrap();
     let head = record(&root, 0);
-    let result = comparison(&base, &head, &[], 254);
+    let result = comparison(&base, &head, &[], 253);
     assert_eq!(result["Summary"]["Regressed"], 1);
     assert_eq!(result["Summary"]["Improved"], 0);
     assert_eq!(result["Commands"].as_array().unwrap().len(), 1);
@@ -1474,7 +1616,7 @@ fn step_listings_select_one_command_sort_limit_and_validate_input() {
         .unwrap();
     row["Heartbeats"] = json!(row["Heartbeats"].as_u64().unwrap() * 3);
     row["Steps"] = json!([]);
-    let result = comparison(&profile, &heavier, &[], 254);
+    let result = comparison(&profile, &heavier, &[], 253);
     assert_eq!(result["Summary"]["Regressed"], 1);
     assert_eq!(result["Commands"][0]["Key"], "repeated");
 }
@@ -1566,7 +1708,7 @@ fn nested_command_elaborators_preserve_synchronous_proof_costs() {
         let base = measure();
         std::fs::write(&path, source.replace("500", "1500")).unwrap();
         let head = measure();
-        let result = comparison(&base, &head, &[], 254);
+        let result = comparison(&base, &head, &[], 253);
         assert_eq!(result["Summary"]["Regressed"], 1);
         assert_eq!(result["Commands"][0]["Key"], "escaped");
         assert!(result["Commands"][0]["BaseHeartbeats"].as_u64().unwrap() > 100_000);
@@ -2105,6 +2247,7 @@ fn hotspots_from_a_recording_follow_its_elapsed_times() {
         vec!["--project-dir", dir, "--profile", &uri, "--detail", "none"],
         vec!["--profile", &uri, "--detail", "steps"],
         vec!["--profile", &uri, "--jobs", "2"],
+        vec!["--profile", &uri, "--file-timeout-seconds", "2"],
         vec!["--profile", &uri, "--paths", "Hot.lean"],
         vec!["--profile", &uri, "--limit", "0"],
         vec!["--project-dir", dir, "--detail", "unknown"],
@@ -2249,6 +2392,24 @@ def tracedTimeout : (fun (_ : True) => True) demand := True.intro
     assert_eq!(row["Name"], "tracedTimeout");
     assert_eq!(row["HasErrors"], false);
     assert_eq!(row["Traced"]["HasErrors"], true);
+    let output = cli(&[
+        "profile",
+        "list-hotspots",
+        "--project-dir",
+        root.to_str().unwrap(),
+        "--paths",
+        "Hot.lean",
+        "--output",
+        "table",
+    ]);
+    assert_code(&output, 254);
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        table
+            .lines()
+            .any(|line| line.contains("tracedTimeout") && line.ends_with(" (incomplete)")),
+        "{table}"
+    );
     let output = cli(&[
         "profile",
         "record-profile",
@@ -2484,13 +2645,13 @@ fn comparisons_satisfy_shuffle_invariance_and_swap_symmetry() {
         ];
         let forward_out = compare(&base, &head, &opts);
         let forward_code = forward_out.status.code().unwrap();
-        assert!(matches!(forward_code, 0 | 254));
+        assert!(matches!(forward_code, 0 | 253));
         let forward: Value = serde_json::from_slice(&forward_out.stdout).unwrap();
         let shuffled = comparison(&base_shuf, &head_shuf, &opts, forward_code);
         assert_eq!(forward, shuffled);
 
         let expected_swap_code = if forward["Summary"]["Improved"].as_u64().unwrap() > 0 {
-            254
+            253
         } else {
             0
         };

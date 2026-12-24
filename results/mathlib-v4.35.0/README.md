@@ -120,7 +120,7 @@ These declarations have Traced.HasErrors=true; their traced breakdowns are incom
 
 ## Time-consuming tactics
 
-This aggregation covers only the top-50 declarations' traced pass, not all of Mathlib. Partial breakdowns from declarations marked incomplete trace are included. Only Inside entries with Class Leanwake.tactic contribute; occurrences sum Count, and declarations count distinct (Path, Key) pairs per tactic kind.
+This aggregation covers only the top-50 declarations' traced pass, not all of Mathlib. Partial breakdowns from declarations marked incomplete trace are included. Only Inside entries with Class Leanwake.tactic and a Kind contribute; occurrences sum Count, and declarations count distinct (Path, Key) pairs per tactic kind.
 
 | Tactic kind | Seconds | ElapsedNs | Occurrences | Declarations |
 | --- | --- | --- | --- | --- |

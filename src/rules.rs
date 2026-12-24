@@ -284,6 +284,16 @@ leanfran::lean! {
 
     def failed (s : Summary) : Bool := 0 < s.regressed
 
+    def exceedsAdded (limit : Option Nat) (row : Row) : Bool :=
+      match limit, row.status, row.head with
+      | some limit, .added, some head => decide (limit < head.heartbeats)
+      | _, _, _ => false
+
+    def addedOver (rows : List Row) (limit : Option Nat) : Nat :=
+      (rows.filter (exceedsAdded limit)).length
+
+    def gateFailed (s : Summary) (over : Nat) : Bool := failed s || decide (0 < over)
+
     theorem summary_acc_regressed (rows : List Row) (s : Summary) :
         (rows.foldl addRow s).regressed =
           s.regressed + (rows.filter (·.status == .regressed)).length := by
@@ -300,6 +310,36 @@ leanfran::lean! {
     theorem failure_iff_regression (rows : List Row) :
         failed (summarize rows) = true ↔ ∃ row ∈ rows, row.status = .regressed := by
       simp [failed, summary_regressed, List.length_pos_iff, List.filter_eq_nil_iff]
+
+    theorem exceedsAdded_iff (limit : Option Nat) (row : Row) :
+        exceedsAdded limit row = true ↔
+          row.status = .added ∧ ∃ l ∈ limit, ∃ h ∈ row.head, l < h.heartbeats := by
+      rcases row with ⟨base, head, status⟩
+      cases limit <;> cases status <;> cases head <;> simp [exceedsAdded]
+
+    theorem addedOver_none (rows : List Row) : addedOver rows none = 0 := by
+      simp [addedOver, exceedsAdded]
+
+    theorem addedOver_monotone (rows : List Row) {l l' : Nat} (loosen : l ≤ l') :
+        addedOver rows (some l') ≤ addedOver rows (some l) := by
+      induction rows with
+      | nil => simp [addedOver]
+      | cons row rows ih =>
+        have step : exceedsAdded (some l') row = true → exceedsAdded (some l) row = true := by
+          simp only [exceedsAdded_iff]
+          rintro ⟨added, _, eq, h, head, lt⟩
+          cases eq
+          exact ⟨added, l, rfl, h, head, Nat.lt_of_le_of_lt loosen lt⟩
+        simp only [addedOver, List.filter_cons] at ih ⊢
+        cases strict : exceedsAdded (some l') row <;>
+          cases loose : exceedsAdded (some l) row <;> simp_all <;> omega
+
+    theorem gate_iff (rows : List Row) (limit : Option Nat) :
+        gateFailed (summarize rows) (addedOver rows limit) = true ↔
+          (∃ row ∈ rows, row.status = .regressed) ∨
+          ∃ row ∈ rows, exceedsAdded limit row = true := by
+      simp [gateFailed, failure_iff_regression, addedOver, List.length_pos_iff,
+        List.filter_eq_nil_iff]
 
     theorem summary_acc_counts (rows : List Row) (s : Summary) :
         (rows.foldl addRow s).improved =

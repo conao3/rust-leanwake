@@ -25,3 +25,43 @@ jobs:
           restore-prefixes-first-match: nix-check-${{ runner.os }}-
       - run: nix flake check --no-build
       - run: nix develop --command make check
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Detect rule changes
+        id: rules
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null &&
+            git diff --quiet "$BASE...HEAD" -- src/rules.rs audit .leanfran leanfran.manifest.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.rules.outputs.changed == 'true'
+        uses: cachix/install-nix-action@v32.1.1
+      - if: steps.rules.outputs.changed == 'true'
+        uses: nix-community/cache-nix-action@v7.0.2
+        with:
+          primary-key: nix-audit-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-check-${{ runner.os }}-
+      - if: steps.rules.outputs.changed == 'true'
+        run: nix develop --command make audit
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: cachix/install-nix-action@v32.1.1
+      - uses: nix-community/cache-nix-action@v7.0.2
+        with:
+          primary-key: nix-macos-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-macos-${{ runner.os }}-
+      - run: nix build --no-link --option cores 3 --max-jobs 1

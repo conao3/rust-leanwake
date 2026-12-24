@@ -75,6 +75,15 @@ pub struct Range {
     pub end: Position,
 }
 
+impl Range {
+    pub fn display(&self) -> String {
+        format!(
+            "{}:{}-{}:{}",
+            self.start.line, self.start.column, self.end.line, self.end.column
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct Position {

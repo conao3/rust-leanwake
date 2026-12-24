@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
 
+const REGRESSION: u8 = 253;
+
 type Ranges = BTreeMap<(String, String), Range>;
 
 fn validate(profile: Profile, side: &str) -> Result<(Vec<Entry>, Ranges)> {
@@ -90,6 +92,7 @@ fn compare_profiles(
     head: Profile,
     relative_threshold_percent: u64,
     absolute_threshold_heartbeats: u64,
+    added_threshold_heartbeats: Option<u64>,
 ) -> Result<(Value, Value, Vec<Value>, bool)> {
     let metadata = |profile: &Profile| {
         json!({
@@ -184,6 +187,7 @@ fn compare_profiles(
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.key.cmp(&b.key))
     });
+    let over = core::added_over(rows.clone(), added_threshold_heartbeats.map(Nat::from));
     let raw_summary = core::summarize(rows);
     let summary = json!({
         "Regressed": summary_count(&raw_summary.regressed)?,
@@ -191,14 +195,16 @@ fn compare_profiles(
         "Unchanged": summary_count(&raw_summary.unchanged)?,
         "Added": summary_count(&raw_summary.added)?,
         "Removed": summary_count(&raw_summary.removed)?,
+        "AddedOverThreshold": summary_count(&over)?,
         "BaseHeartbeats": natural_json(&raw_summary.base_heartbeats)?,
         "HeadHeartbeats": natural_json(&raw_summary.head_heartbeats)?,
     });
-    let failed = core::failed(raw_summary);
+    let failed = core::gate_failed(raw_summary, over);
     let commands: Vec<_> = displayed.into_iter().map(|row| row.value).collect();
     let thresholds = json!({
         "RelativeThresholdPercent": relative_threshold_percent,
         "AbsoluteThresholdHeartbeats": absolute_threshold_heartbeats,
+        "AddedThresholdHeartbeats": added_threshold_heartbeats,
     });
     Ok((summary, thresholds, commands, failed))
 }
@@ -206,14 +212,21 @@ fn compare_profiles(
 pub fn run(options: Compare, output: Output) -> Result<u8> {
     let base = crate::model::read(&options.base_profile, "--base-profile")?;
     let head = crate::model::read(&options.head_profile, "--head-profile")?;
+    if base.tool.version != head.tool.version {
+        eprintln!(
+            "leanwake: Tool.Version differs: base={}, head={}; measurements from different leanwake versions may not be comparable",
+            base.tool.version, head.tool.version
+        );
+    }
     let (summary, thresholds, commands, failed) = compare_profiles(
         base,
         head,
         options.relative_threshold_percent,
         options.absolute_threshold_heartbeats,
+        options.added_threshold_heartbeats,
     )?;
     emit(&summary, &thresholds, &commands, output)?;
-    Ok(if failed { 254 } else { 0 })
+    Ok(if failed { REGRESSION } else { 0 })
 }
 
 fn emit(summary: &Value, thresholds: &Value, commands: &[Value], output: Output) -> Result<()> {
@@ -227,23 +240,32 @@ fn emit(summary: &Value, thresholds: &Value, commands: &[Value], output: Output)
             }))?
         )?,
         Output::Text | Output::Table => {
-            writeln!(
-                stdout,
-                "Regressed: {}  Improved: {}  Unchanged: {}  Added: {}  Removed: {}",
-                summary["Regressed"],
-                summary["Improved"],
-                summary["Unchanged"],
-                summary["Added"],
-                summary["Removed"]
-            )?;
-            writeln!(
-                stdout,
-                "Heartbeats: {} -> {}; thresholds: > {} heartbeats and > {}%",
-                summary["BaseHeartbeats"],
-                summary["HeadHeartbeats"],
-                thresholds["AbsoluteThresholdHeartbeats"],
-                thresholds["RelativeThresholdPercent"]
-            )?;
+            if matches!(output, Output::Table) {
+                writeln!(
+                    stdout,
+                    "Regressed: {}  Improved: {}  Unchanged: {}  Added: {}  Removed: {}",
+                    summary["Regressed"],
+                    summary["Improved"],
+                    summary["Unchanged"],
+                    summary["Added"],
+                    summary["Removed"]
+                )?;
+                writeln!(
+                    stdout,
+                    "Heartbeats: {} -> {}; thresholds: > {} heartbeats and > {}%",
+                    summary["BaseHeartbeats"],
+                    summary["HeadHeartbeats"],
+                    thresholds["AbsoluteThresholdHeartbeats"],
+                    thresholds["RelativeThresholdPercent"]
+                )?;
+                if !thresholds["AddedThresholdHeartbeats"].is_null() {
+                    writeln!(
+                        stdout,
+                        "Added over {} heartbeats: {}",
+                        thresholds["AddedThresholdHeartbeats"], summary["AddedOverThreshold"]
+                    )?;
+                }
+            }
             let fields = [
                 "Status",
                 "BaseHeartbeats",
@@ -252,18 +274,20 @@ fn emit(summary: &Value, thresholds: &Value, commands: &[Value], output: Output)
                 "Path",
                 "Key",
             ];
-            writeln!(stdout, "{}", fields.join("\t"))?;
-            for row in commands {
-                let values: Vec<_> = fields
-                    .iter()
-                    .map(|field| match &row[*field] {
-                        Value::String(text) => text.clone(),
-                        Value::Null => "-".into(),
-                        value => value.to_string(),
-                    })
-                    .collect();
-                writeln!(stdout, "{}", values.join("\t"))?;
-            }
+            let cells: Vec<Vec<String>> = commands
+                .iter()
+                .map(|row| {
+                    fields
+                        .iter()
+                        .map(|field| match &row[*field] {
+                            Value::String(text) => text.clone(),
+                            Value::Null => "-".into(),
+                            value => value.to_string(),
+                        })
+                        .collect()
+                })
+                .collect();
+            crate::table::write(&mut stdout, output, &fields, &cells, &[1, 2, 3])?;
         }
     }
     Ok(())
@@ -336,11 +360,11 @@ mod tests {
             ("A.lean", "add", 70, 900),
         ]);
         let (summary, thresholds, commands, failed) =
-            compare_profiles(base, head, 1, 1_000).unwrap();
+            compare_profiles(base, head, 1, 1_000, Some(899)).unwrap();
         assert!(failed);
         assert_eq!(
             thresholds,
-            json!({"RelativeThresholdPercent": 1, "AbsoluteThresholdHeartbeats": 1000})
+            json!({"RelativeThresholdPercent": 1, "AbsoluteThresholdHeartbeats": 1000, "AddedThresholdHeartbeats": 899})
         );
         assert_eq!(
             summary,
@@ -350,6 +374,7 @@ mod tests {
                 "Unchanged": 1,
                 "Added": 1,
                 "Removed": 1,
+                "AddedOverThreshold": 1,
                 "BaseHeartbeats": 45_400,
                 "HeadHeartbeats": 42_900,
             })

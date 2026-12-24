@@ -65,6 +65,14 @@ fn positive(input: &str) -> Result<usize, String> {
     }
 }
 
+fn seconds(input: &str) -> Result<u64, String> {
+    positive(input).and_then(|n| u64::try_from(n).map_err(|e| e.to_string()))
+}
+
+pub fn default_jobs() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_DEFAULT_JOBS))
+}
+
 fn output(input: &str) -> Result<Output, String> {
     Output::from_str(value(input)?.trim(), false)
 }
@@ -173,8 +181,10 @@ pub struct Record {
     pub paths: Vec<PathBuf>,
     #[arg(long, value_name = "FILE", value_parser = path, help = "Write JSON profile atomically to FILE")]
     pub output_file: Option<PathBuf>,
-    #[arg(long, default_value = "1", value_name = "N", value_parser = positive, help = "Maximum parallel file workers")]
+    #[arg(long, default_value_t = default_jobs(), value_name = "N", value_parser = positive, help = "Maximum parallel file workers; the default is the available CPUs, at most 4")]
     pub jobs: usize,
+    #[arg(long, value_name = "SECONDS", value_parser = seconds, help = "Stop a file after this many seconds and record it with errors; unlimited by default")]
+    pub file_timeout_seconds: Option<u64>,
     #[arg(long, default_value = "none", value_name = "none|steps", value_parser = detail, help = "Trace detail level")]
     pub detail: Detail,
     #[arg(long, default_value_t = STEP_THRESHOLD_NS, value_name = "NS", value_parser = natural, help = "Minimum non-tactic trace node duration to keep in nanoseconds")]
@@ -184,6 +194,7 @@ pub struct Record {
 }
 
 pub const STEP_THRESHOLD_NS: u64 = 100_000;
+pub const MAX_DEFAULT_JOBS: usize = 4;
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("input").required(true).multiple(true).args(["project_dir", "profile"])))]
@@ -192,8 +203,10 @@ pub struct Hotspots {
     pub project_dir: Option<PathBuf>,
     #[arg(long, num_args = 1.., value_name = "PATH", value_parser = path, help = "Relative source files or directories to measure")]
     pub paths: Vec<PathBuf>,
-    #[arg(long, value_name = "N", value_parser = positive, help = "Maximum parallel file workers")]
+    #[arg(long, value_name = "N", value_parser = positive, help = "Maximum parallel file workers; the default is the available CPUs, at most 4")]
     pub jobs: Option<usize>,
+    #[arg(long, value_name = "SECONDS", value_parser = seconds, help = "Stop a file after this many seconds and report it with errors; unlimited by default")]
+    pub file_timeout_seconds: Option<u64>,
     #[arg(long, value_name = "FILE_OR_JSON", value_parser = value, help = "Existing detail=none profile JSON or file://PATH")]
     pub profile: Option<String>,
     #[arg(long, default_value = "10", value_name = "N", value_parser = positive, help = "Maximum number of hotspots to list")]
@@ -212,6 +225,8 @@ pub struct Compare {
     pub relative_threshold_percent: u64,
     #[arg(long, default_value = "1000", value_name = "HEARTBEATS", value_parser = natural, help = "Strict absolute heartbeat growth threshold")]
     pub absolute_threshold_heartbeats: u64,
+    #[arg(long, value_name = "HEARTBEATS", value_parser = natural, help = "Fail when an added command exceeds this many heartbeats; unlimited by default")]
+    pub added_threshold_heartbeats: Option<u64>,
 }
 
 pub fn normalize_help(args: &mut [OsString]) {

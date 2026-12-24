@@ -266,7 +266,7 @@ fn completed_and_failed_lake_builds_stop_background_descendants() {
 }
 
 #[test]
-fn input_write_errors_stop_descendants_before_joining_readers() {
+fn unread_input_marks_the_file_failed_and_stops_descendants() {
     let root = project("def dependency : Nat := 1\n");
     std::fs::write(root.join("Probe.lean"), "def value : Nat := 1\n").unwrap();
     let config = root.join("lakefile.toml");
@@ -308,7 +308,7 @@ fn input_write_errors_stop_descendants_before_joining_readers() {
             .unwrap(),
     );
     let descendant = ready(&root, &mut host, "descendant.pid");
-    assert_eq!(wait_host(&mut host).code(), Some(255));
+    assert_eq!(wait_host(&mut host).code(), Some(254));
     assert_stopped(&descendant);
 }
 

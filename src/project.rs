@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{
@@ -135,6 +136,15 @@ impl Selection {
         }
     }
 
+    fn skipped(self, path: &Path, reason: &str) {
+        if self == Self::ExplicitPath {
+            eprintln!(
+                "leanwake: --paths ({}): skipped because it is {reason}",
+                path.display()
+            );
+        }
+    }
+
     fn fs_error(self, path: &Path, error: std::io::Error) -> Error {
         match self {
             Self::Checkpoint => Error::target(format!("--profile: {}: {error}", path.display())),
@@ -157,6 +167,7 @@ fn visit(
         match part {
             std::path::Component::Normal(name) => {
                 if name.to_string_lossy().starts_with('.') {
+                    selection.skipped(path, "a hidden path");
                     return Ok(());
                 }
                 cursor.push(name);
@@ -175,12 +186,14 @@ fn visit(
             .file_type()
             .is_symlink()
         {
+            selection.skipped(path, "a symbolic link or below one");
             return Ok(());
         }
     }
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| selection.error(format!("{}: {e}", path.display())))?;
     if meta.file_type().is_symlink() {
+        selection.skipped(path, "a symbolic link");
         return Ok(());
     }
     let absolute = path
@@ -217,6 +230,7 @@ fn prepare(
     options: &Record,
     root: &Path,
     helper: &Path,
+    sysroot: Option<&str>,
 ) -> Result<(Vec<Prepared>, HashMap<String, String>)> {
     let mut files = BTreeSet::new();
     if options.paths.is_empty() {
@@ -259,6 +273,9 @@ fn prepare(
     let files_input = serde_json::to_vec(&files)?;
     let mut helper_cmd = lake(root);
     helper_cmd.arg("env").arg(helper);
+    if let Some(sysroot) = sysroot {
+        helper_cmd.env("LEAN_SYSROOT", sysroot);
+    }
     let helper_output = process::run(&mut helper_cmd, Some(&files_input))?;
     if !helper_output.status.success() {
         return Err(Error::target(format!(
@@ -351,7 +368,11 @@ fn prepare(
             );
         }
     }
-    Ok((prepared, info.environment))
+    let mut environment = info.environment;
+    if let Some(sysroot) = sysroot {
+        environment.insert("LEAN_SYSROOT".into(), sysroot.to_owned());
+    }
+    Ok((prepared, environment))
 }
 
 fn failed_file(file: &Prepared) -> File {
@@ -422,14 +443,26 @@ fn measure(ctx: &MeasureContext<'_>, response_path: &Path, file: &Prepared) -> R
     });
     let mut input = serde_json::to_vec(&request)?;
     input.push(b'\n');
-    let output = process::run_redirected(
+    let finished = process::run_redirected(
         Command::new(ctx.adapter)
             .current_dir(ctx.root)
             .envs(ctx.environment),
         Some(&input),
+        ctx.options
+            .file_timeout_seconds
+            .map(std::time::Duration::from_secs),
     )?;
+    let output = finished.output;
     let response_bytes = std::fs::read(response_path).ok();
     let _ = std::fs::remove_file(response_path);
+    if finished.timed_out {
+        eprintln!(
+            "leanwake: stopped {} after --file-timeout-seconds {}",
+            file.path,
+            ctx.options.file_timeout_seconds.unwrap_or_default()
+        );
+        return Ok(failed_file(file));
+    }
     if let Some(bytes) = &response_bytes {
         check_envelope_versions(ctx.adapter, bytes)?;
     }
@@ -509,13 +542,34 @@ fn resolve_project_root(project_dir: &Path) -> Result<PathBuf> {
     let toolchain_path = root.join("lean-toolchain");
     let toolchain = std::fs::read_to_string(&toolchain_path)
         .map_err(|e| Error::target(format!("{}: {e}", toolchain_path.display())))?;
-    if toolchain.trim() != "leanprover/lean4:v4.35.0" {
+    if !supported_toolchain(&toolchain) {
         return Err(Error::target(format!(
             "{}: project must use leanprover/lean4:v4.35.0",
             toolchain_path.display()
         )));
     }
     Ok(root)
+}
+
+fn supported_toolchain(text: &str) -> bool {
+    let name = text.trim();
+    let release = name.strip_prefix("leanprover/lean4:").unwrap_or(name);
+    release.strip_prefix('v').unwrap_or(release) == "4.35.0"
+}
+
+fn lean_sysroot() -> Result<Option<String>> {
+    if std::env::var_os("LEAN_SYSROOT").is_some() {
+        return Ok(None);
+    }
+    let prefix = String::from_utf8(process::checked(
+        Command::new("lean").arg("--print-prefix"),
+    )?)
+    .map_err(|e| Error::internal(e.to_string()))?;
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        return Err(Error::internal("lean --print-prefix printed no sysroot"));
+    }
+    Ok(Some(prefix.to_owned()))
 }
 
 fn check_lean_version() -> Result<String> {
@@ -614,7 +668,8 @@ pub fn record(options: &Record, targets: Option<&Targets>) -> Result<Profile> {
         )));
     }
     let version = check_lean_version()?;
-    let (files, environment) = prepare(options, &root, &helper)?;
+    let sysroot = lean_sysroot()?;
+    let (files, environment) = prepare(options, &root, &helper, sysroot.as_deref())?;
     let response_dir = ResponseDir::create()?;
     let ctx = MeasureContext {
         root: &root,
@@ -623,9 +678,20 @@ pub fn record(options: &Record, targets: Option<&Targets>) -> Result<Profile> {
         options,
         targets,
     };
+    let progress = std::io::stderr().is_terminal();
+    let finished = AtomicUsize::new(0);
     let files = run_workers(files.len(), options.jobs, |index| {
         let response_path = response_dir.0.join(format!("response-{index}.json"));
-        measure(&ctx, &response_path, &files[index])
+        let measured = measure(&ctx, &response_path, &files[index])?;
+        if progress {
+            eprintln!(
+                "leanwake: [{}/{}] {}",
+                finished.fetch_add(1, Ordering::Relaxed) + 1,
+                files.len(),
+                measured.path
+            );
+        }
+        Ok(measured)
     })?;
     Ok(Profile {
         schema_version: crate::model::SCHEMA_VERSION,
@@ -761,6 +827,28 @@ mod tests {
             254
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn supported_toolchain_accepts_elan_spellings_of_the_pinned_release() {
+        for text in [
+            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:4.35.0\n",
+            "  v4.35.0\r\n",
+            "4.35.0",
+        ] {
+            assert!(supported_toolchain(text), "{text:?}");
+        }
+        for text in [
+            "",
+            "leanprover/lean4:v4.35.1",
+            "leanprover/lean4:v4.35.0-rc1",
+            "leanprover/lean4-nightly:v4.35.0",
+            "vv4.35.0",
+            "stable",
+        ] {
+            assert!(!supported_toolchain(text), "{text:?}");
+        }
     }
 
     #[test]

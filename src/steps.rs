@@ -65,30 +65,27 @@ pub fn run(
             )?;
         }
         Output::Text | Output::Table => {
-            if matches!(output, Output::Table) {
-                writeln!(stdout, "ElapsedNs\tDepth\tRange\tClass\tKind")?;
-            }
-            for (step, depth) in rows {
-                let range = step
-                    .range
-                    .as_ref()
-                    .map(|range| {
-                        format!(
-                            "{}:{}-{}:{}",
-                            range.start.line, range.start.column, range.end.line, range.end.column,
-                        )
-                    })
-                    .unwrap_or_else(|| "-".into());
-                writeln!(
-                    stdout,
-                    "{}\t{}\t{}\t{}\t{}",
-                    step.elapsed_ns,
-                    depth,
-                    range,
-                    step.class,
-                    step.kind.as_deref().unwrap_or("-")
-                )?;
-            }
+            let cells: Vec<Vec<String>> = rows
+                .iter()
+                .map(|(step, depth)| {
+                    vec![
+                        step.elapsed_ns.to_string(),
+                        depth.to_string(),
+                        step.range
+                            .as_ref()
+                            .map_or_else(|| "-".into(), crate::model::Range::display),
+                        step.class.clone(),
+                        step.kind.clone().unwrap_or_else(|| "-".into()),
+                    ]
+                })
+                .collect();
+            crate::table::write(
+                &mut stdout,
+                output,
+                &["ElapsedNs", "Depth", "Range", "Class", "Kind"],
+                &cells,
+                &[0, 1],
+            )?;
         }
     }
     Ok(0)

@@ -114,9 +114,9 @@ def render(hotspots, metadata, error_summary):
             ]
         )
         for item in inside:
-            if item["Class"] != "Leanwake.tactic":
+            kind = item["Kind"]
+            if item["Class"] != "Leanwake.tactic" or kind is None:
                 continue
-            kind = item["Kind"] or "unknown"
             aggregate = tactics.setdefault(
                 kind, {"ElapsedNs": 0, "Count": 0, "Declarations": set()}
             )
@@ -223,7 +223,7 @@ def render(hotspots, metadata, error_summary):
         (
             "This aggregation covers only the top-50 declarations' traced pass, not all of Mathlib. "
             "Partial breakdowns from declarations marked incomplete trace are included. "
-            "Only Inside entries with Class Leanwake.tactic contribute; occurrences sum Count, "
+            "Only Inside entries with Class Leanwake.tactic and a Kind contribute; occurrences sum Count, "
             "and declarations count distinct (Path, Key) pairs per tactic kind."
         ),
         "",

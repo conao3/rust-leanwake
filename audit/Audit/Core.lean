@@ -25,3 +25,5 @@ instance : Plausible.Arbitrary core.Entry where
 set_option assay.timeout 120000 in
 #assay core.matchFiles
 #assay core.addRow core.summarize core.failed
+#assay core.exceedsAdded core.addedOver core.gateFailed using
+  core.exceedsAdded_iff core.addedOver_none core.addedOver_monotone core.gate_iff

@@ -8,6 +8,7 @@ mod process;
 mod project;
 mod rules;
 mod steps;
+mod table;
 
 use clap::Parser;
 use cli::{Cli, Command, Output, ProfileCommand, QueryFilters};
@@ -62,39 +63,43 @@ fn file_rows(profile: &Profile, filters: &QueryFilters) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
-fn emit(value: &Value, rows: &[Value], output: Output) -> Result<()> {
+const COMMAND_FIELDS: [&str; 5] = ["ElapsedNs", "Heartbeats", "Path", "Key", "HasErrors"];
+const COMMAND_RIGHT_ALIGNED: [usize; 2] = [0, 1];
+const FILE_FIELDS: [&str; 6] = [
+    "Path",
+    "Module",
+    "Commands",
+    "Heartbeats",
+    "ElapsedNs",
+    "HasErrors",
+];
+const FILE_RIGHT_ALIGNED: [usize; 3] = [2, 3, 4];
+
+fn emit(
+    value: &Value,
+    rows: &[Value],
+    fields: &[&str],
+    right_aligned: &[usize],
+    output: Output,
+) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
-    match output {
-        Output::Json => writeln!(stdout, "{}", serde_json::to_string_pretty(value)?)?,
-        Output::Text | Output::Table => {
-            let command_rows = value.get("Commands").is_some();
-            let fields: &[&str] = if command_rows {
-                &["ElapsedNs", "Heartbeats", "Path", "Key", "HasErrors"]
-            } else {
-                &[
-                    "Path",
-                    "Module",
-                    "Commands",
-                    "Heartbeats",
-                    "ElapsedNs",
-                    "HasErrors",
-                ]
-            };
-            if matches!(output, Output::Table) {
-                writeln!(stdout, "{}", fields.join("\t"))?;
-            }
-            for row in rows {
-                let values: Vec<_> = fields
-                    .iter()
-                    .map(|key| match &row[*key] {
-                        Value::String(text) => text.clone(),
-                        value => value.to_string(),
-                    })
-                    .collect();
-                writeln!(stdout, "{}", values.join("\t"))?;
-            }
-        }
+    if matches!(output, Output::Json) {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(value)?)?;
+        return Ok(());
     }
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            fields
+                .iter()
+                .map(|key| match &row[*key] {
+                    Value::String(text) => text.clone(),
+                    value => value.to_string(),
+                })
+                .collect()
+        })
+        .collect();
+    table::write(&mut stdout, output, fields, &cells, right_aligned)?;
     Ok(())
 }
 
@@ -197,9 +202,14 @@ fn run(cli: Cli) -> Result<u8> {
             } else if matches!(cli.output, Output::Json) {
                 json_io::write(&profile, std::io::stdout().lock())?;
             } else {
+                eprintln!(
+                    "leanwake: the profile is not saved; use --output-file FILE or --output json to keep it"
+                );
                 emit(
                     &json!({}),
                     &file_rows(&profile, &QueryFilters::default())?,
+                    &FILE_FIELDS,
+                    &FILE_RIGHT_ALIGNED,
                     cli.output,
                 )?;
             }
@@ -207,7 +217,13 @@ fn run(cli: Cli) -> Result<u8> {
         }
         ProfileCommand::ListFiles { profile, filters } => {
             let rows = file_rows(&load_profile(&profile)?, &filters)?;
-            emit(&json!({"Files": rows}), &rows, cli.output)?;
+            emit(
+                &json!({"Files": rows}),
+                &rows,
+                &FILE_FIELDS,
+                &FILE_RIGHT_ALIGNED,
+                cli.output,
+            )?;
             Ok(0)
         }
         ProfileCommand::ListCommands {
@@ -258,7 +274,13 @@ fn run(cli: Cli) -> Result<u8> {
                         "HasErrors": command.has_errors})
                 })
                 .collect();
-            emit(&json!({"Commands": rows}), &rows, cli.output)?;
+            emit(
+                &json!({"Commands": rows}),
+                &rows,
+                &COMMAND_FIELDS,
+                &COMMAND_RIGHT_ALIGNED,
+                cli.output,
+            )?;
             Ok(0)
         }
     }

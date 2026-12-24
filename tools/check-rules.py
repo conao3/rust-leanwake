@@ -92,8 +92,9 @@ def main (args : List String) : IO Unit := do
     idx := idx + 1
     let a := header[0]!.toNat!
     let r := header[1]!.toNat!
-    let nb := header[2]!.toNat!
-    let nh := header[3]!.toNat!
+    let limit := header[2]!.toNat?
+    let nb := header[3]!.toNat!
+    let nh := header[4]!.toNat!
     let mut base : List core.Entry := []
     for _ in [0:nb] do
       base := base ++ [parseEntry lines[idx]!]
@@ -110,17 +111,20 @@ def main (args : List String) : IO Unit := do
     let flatSummary := core.summarize (core.matchEntries base head a r)
     if summary != flatSummary then
       throw <| IO.userError "grouped and flat summaries differ"
-    let exitCode := if core.failed summary then 254 else 0
+    let over := core.addedOver rows limit
+    let exitCode := if core.gateFailed summary over then 253 else 0
     let sorted := (rows.filter (fun row => row.status != .unchanged)).foldl
       (fun acc row => insertRow row acc) []
     let cmds := String.intercalate "," (sorted.map rowJson)
     let summaryJson :=
       s!"\\{\\"Regressed\\":{summary.regressed},\\"Improved\\":{summary.improved},"
         ++ s!"\\"Unchanged\\":{summary.unchanged},\\"Added\\":{summary.added},"
-        ++ s!"\\"Removed\\":{summary.removed},\\"BaseHeartbeats\\":{summary.baseHeartbeats},"
+        ++ s!"\\"Removed\\":{summary.removed},\\"AddedOverThreshold\\":{over},"
+        ++ s!"\\"BaseHeartbeats\\":{summary.baseHeartbeats},"
         ++ s!"\\"HeadHeartbeats\\":{summary.headHeartbeats}}"
     let thresholdsJson :=
-      s!"\\{\\"RelativeThresholdPercent\\":{r},\\"AbsoluteThresholdHeartbeats\\":{a}}"
+      s!"\\{\\"RelativeThresholdPercent\\":{r},\\"AbsoluteThresholdHeartbeats\\":{a},"
+        ++ s!"\\"AddedThresholdHeartbeats\\":{(limit.map toString).getD "null"}}"
     IO.println s!"\\{\\"ExitCode\\":{exitCode},\\"Summary\\":{summaryJson},\\"Thresholds\\":{thresholdsJson},\\"Commands\\":[{cmds}]}"
 """
 
@@ -262,7 +266,8 @@ def generate_cases():
         base = [(p, k, pick_hb()) for p, k in base_ids]
         head = [(p, k, pick_hb()) for p, k in head_ids]
         cases.append((base, head, rng.choice(thresholds_a), rng.choice(thresholds_r)))
-    return cases
+    limits = [None, 0, 1, 100, 1000, 500_000, U64_MAX]
+    return [(*case, rng.choice(limits)) for case in cases]
 
 
 def check_differential(directory, expected):
@@ -273,8 +278,10 @@ def check_differential(directory, expected):
     assert len(cases) >= 100
     cases_file = directory / "cases.tsv"
     lines = []
-    for base, head, a, r in cases:
-        lines.append(f"{a}\t{r}\t{len(base)}\t{len(head)}")
+    for base, head, a, r, limit in cases:
+        lines.append(
+            f"{a}\t{r}\t{'-' if limit is None else limit}\t{len(base)}\t{len(head)}"
+        )
         for path, key, hb in base:
             lines.append(f"{path}\t{key}\t{hb}")
         for path, key, hb in head:
@@ -287,7 +294,9 @@ def check_differential(directory, expected):
     assert len(lean_results) == len(cases), (len(lean_results), len(cases))
     base_file = directory / "base.json"
     head_file = directory / "head.json"
-    for index, ((base, head, a, r), lean_res) in enumerate(zip(cases, lean_results)):
+    for index, ((base, head, a, r, limit), lean_res) in enumerate(
+        zip(cases, lean_results)
+    ):
         base_file.write_text(json.dumps(build_profile(base)))
         head_file.write_text(json.dumps(build_profile(head)))
         proc = subprocess.run(
@@ -303,6 +312,11 @@ def check_differential(directory, expected):
                 str(a),
                 "--relative-threshold-percent",
                 str(r),
+                *(
+                    []
+                    if limit is None
+                    else ["--added-threshold-heartbeats", str(limit)]
+                ),
             ],
             check=False,
             text=True,
@@ -404,6 +418,11 @@ def main():
             "row classification": expected.replace(
                 "| none => .removed",
                 "| none => .added",
+                1,
+            ),
+            "added gate": expected.replace(
+                "decide (limit < head.heartbeats)",
+                "decide (limit ≤ head.heartbeats)",
                 1,
             ),
             "summary accumulation": expected.replace(

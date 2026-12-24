@@ -25,16 +25,38 @@
 
 # leanwake
 
-leanwake tells you, with 1 command, which proofs in a Lean 4.35.0 Lake project take the most time and which tactic inside each of them uses that time. It ranks declarations by elaboration time measured without tracing, then elaborates only the listed declarations again under Lean's trace profiler to break their time down by tactic. You can save the same recordings and compare them to catch heartbeat regressions in CI. The comparison rules are defined and proved in Lean and generated into Rust with [leanfran](https://github.com/conao3/lean-leanfran).
+A slow Lean build tells you which file is slow. It doesn't tell you which proof in that file takes the time, or which tactic inside the proof to change. leanwake answers both with 1 command in a Lean 4.35.0 Lake project:
+
+```sh
+nix run github:conao3/rust-leanwake -- profile list-hotspots --project-dir . --output table
+```
+
+Before, `lake build` on `tests/fixtures/hotspots` reports files:
+
+```text
+✔ [2/5] Built Hot.Quick (247ms)
+✔ [3/5] Built Hot.Slow (742ms)
+✔ [4/5] Built Hot (212ms)
+```
+
+After, leanwake reports the proof, the tactic and its source range:
+
+```text
+0.56 s in 6 commands and 3 files; the 6 listed take 100.0%
+Seconds  Share  Location          Declaration  Heartbeats  Inside
+   0.50  88.0%  Hot/Slow.lean:4   slow            3132846  decide 6:4-6:18 x1 98.7%
+```
+
+It ranks declarations by elaboration time measured without tracing, then elaborates only the listed declarations again under Lean's trace profiler to break their time down. You can save the same recordings and compare them to catch heartbeat regressions in CI. The comparison rules are defined and proved in Lean and generated into Rust with [leanfran](https://github.com/conao3/lean-leanfran).
 
 The name pairs `Lean` with `wake`, the trail left behind by a ship (and 1 letter away from `Lake`): tracing where proof elaboration spent time and comparing 2 wakes before and after a change.
 
 ## Highlights
 
-- `profile list-hotspots` ranks the slowest declarations and names the tactic and source range that use their time, such as `decide 6:4-6:18 x1 98.3%`.
+- `profile list-hotspots` ranks the slowest declarations and names the tactic and source range that use their time, such as `decide 6:4-6:18 x1 98.7%`.
 - Ranking and times come from an untraced pass, so tracing overhead doesn't reorder the list. The second pass traces only the files that contain listed declarations.
-- `profile compare-profiles` matches commands by `(Path, Key)` and exits with 254 when a command grows by more than 1,000 heartbeats and 1% (the defaults), so a CI step fails on the regression.
-- 28 theorems in Lean cover matching, classification, aggregation and failure, and the CLI calls the Rust generated from them.
+- `profile compare-profiles` matches commands by `(Path, Key)` and exits with 253 when a command grows by more than 1,000 heartbeats and 1% (the defaults), so a CI step fails on the regression.
+- 32 theorems in Lean cover matching, classification, aggregation and failure, and the CLI calls the Rust generated from them.
 - Recordings carry their toolchain and measurement conditions, and leanwake rejects comparisons between recordings made under different conditions.
 
 ## Installation
@@ -45,13 +67,12 @@ Install the Rust CLI from crates.io with Cargo.
 cargo install leanwake
 ```
 
-The CLI also needs the native Lean helpers (`make -C native build` builds both `leanwake-adapter` and `leanwake-project` into the same directory) and `LEAN_SYSROOT`. From a matching tag checkout of this repository with Lean and Lake 4.35.0 on your `PATH`, run:
+The CLI also needs the native Lean helpers; `make -C native build` builds both `leanwake-adapter` and `leanwake-project` into the same directory. `LEAN_SYSROOT` is optional: when it is unset, leanwake uses the output of `lean --print-prefix`. From a matching tag checkout of this repository with Lean and Lake 4.35.0 on your `PATH`, run:
 
 ```sh
 git clone --branch v0.2.1 --depth 1 https://github.com/conao3/rust-leanwake.git
 cd rust-leanwake
 make -C native build
-export LEAN_SYSROOT="$(lean --print-prefix)"
 export LEANWAKE_ADAPTER="$PWD/native/.lake/build/bin/leanwake-adapter"
 ```
 
@@ -78,21 +99,23 @@ nix run github:conao3/rust-leanwake -- profile list-hotspots \
 ```
 
 ```text
-1.09 s in 6 commands and 3 files; the 6 listed take 100.0%
+0.56 s in 6 commands and 3 files; the 6 listed take 100.0%
 Seconds  Share  Location          Declaration  Heartbeats  Inside
-   0.92  84.6%  Hot/Slow.lean:4   slow            3132843  decide 6:4-6:18 x1 98.3%
-   0.07   6.4%  Hot/Slow.lean:1   small             18007  simp 2:2-2:6 x1 2.8%
-   0.07   6.1%  Hot/Quick.lean:1  double            18804  addDecl x1 85.7%
-   0.02   1.9%  Hot/Slow.lean:9   termMode          85105  Meta.whnf x241 50.3%
-   0.01   0.6%  Hot/Quick.lean:5  add_zero'         17293  simp 6:2-6:6 x1 17.4%
-   0.00   0.3%  Hot/Quick.lean:3  double_zero        8408  Elab.command x1 50.6%
+   0.50  88.0%  Hot/Slow.lean:4   slow            3132846  decide 6:4-6:18 x1 98.7%
+   0.03   4.8%  Hot/Slow.lean:1   small             18010  addDecl x1 85.4%
+   0.03   4.8%  Hot/Quick.lean:1  double            18807  addDecl x1 84.7%
+   0.01   1.5%  Hot/Slow.lean:9   termMode          85108  Meta.whnf x143 40.4%
+   0.00   0.5%  Hot/Quick.lean:5  add_zero'         17296  Elab.step x2 42.1%
+   0.00   0.3%  Hot/Quick.lean:3  double_zero        8411  Elab.command x1 87.6%
 ```
 
-The first line gives the total elaboration time of all measured commands, the numbers of commands and files, and the share of the total taken by the listed rows. Each row is one top-level command in descending elapsed time: elapsed time in seconds, share of the total, file and start line, declaration name (the first of `Names`, or the command kind for commands that introduce no named declaration), raw heartbeats, and the largest entry of the breakdown. `decide 6:4-6:18 x1 98.3%` means that the `decide` tactic at line 6, columns 4 to 18, ran once and took 98.3% of the declaration's traced time. Lines are one-based, columns zero-based, and end positions exclusive.
+The first line gives the total elaboration time of all measured commands, the numbers of commands and files, and the share of the total taken by the listed rows. Each row is one top-level command in descending elapsed time: elapsed time in seconds, share of the total, file and start line, declaration name (the first of `Names`, or the command kind for commands that introduce no named declaration), raw heartbeats, and the largest entry of the breakdown. Declaration names omit the `_private.<module>.0.` prefix of private declarations; `Key` keeps it. `decide 6:4-6:18 x1 98.7%` means that the `decide` tactic at line 6, columns 4 to 18, ran once and took 98.7% of the declaration's traced time. Lines are one-based, columns zero-based, and end positions exclusive.
 
-The breakdown groups the innermost tactic nodes that carry a source range by tactic kind and range, and sums their time; `x4` means the tactic node at that position ran 4 times, for example under `<;>` or `all_goals`. When a chain of nodes shares 1 range, the row names the outermost tactic that isn't a tactic sequence. A declaration without tactic nodes, such as a term-mode proof or a definition, shows the trace classes with the most self time (node time minus the time of its retained children) instead, like `Meta.whnf` and `addDecl` above. Breakdown shares are relative to the declaration's time in the traced pass and never add up to more than 100%; the remainder is spent outside the listed tactics, for example in the kernel check of the finished proof.
+The breakdown groups the innermost tactic nodes that carry a source range by tactic kind and range, and sums their time; `x4` means the tactic node at that position ran 4 times, for example under `<;>` or `all_goals`. When a chain of nodes shares 1 range, the row names the outermost tactic that isn't a tactic sequence, `paren` or `focus`. Time outside these tactics is listed by trace class as self time (node time minus the time of its retained children), like `Meta.whnf` and `addDecl` above. A term-mode proof that spends 1% in a small tactic therefore shows the trace class that takes the rest. Breakdown shares are relative to the declaration's time in the traced pass. Entries don't overlap within one thread, but trace trees collected from parallel snapshot tasks can overlap in wall-clock time, so shares can add up to more than 100%. A sum below 100% means that the remainder is outside every retained trace node.
 
-The default is `--limit 10`. JSON, the default output, carries the full data with PascalCase keys: `ElapsedNs`, `Commands`, `Files`, `FilesWithErrors`, `ListedElapsedNs`, `ListedShare` and `Hotspots`. Each hotspot has `Path`, `Module`, `Key`, `Name`, `Kind`, `Range`, `ElapsedNs`, `Share`, `Heartbeats` and `HasErrors`, and with the breakdown a `Traced` object with the traced `ElapsedNs`, `HasErrors` and every `Inside` entry (`Class`, `Kind`, `Range`, `Count`, `ElapsedNs`, `Share`). This excerpt is the hotspot of `--limit 1` on the same fixture, with the other two `Inside` entries omitted:
+`--output text` prints the rows as tab-separated values without a summary or header, and `--output table` prints aligned columns with a header. Every subcommand follows this rule.
+
+The default is `--limit 10`. JSON, the default output, carries the full data with PascalCase keys: `ElapsedNs`, `Commands`, `Files`, `FilesWithErrors`, `ListedElapsedNs`, `ListedShare` and `Hotspots`. Each hotspot has `Path`, `Module`, `Key`, `Name`, `Kind`, `Range`, `ElapsedNs`, `Share`, `Heartbeats` and `HasErrors`, and with the breakdown a `Traced` object with the traced `ElapsedNs`, `HasErrors` and every `Inside` entry (`Class`, `Kind`, `Range`, `Count`, `ElapsedNs`, `Share`). This excerpt is the hotspot of `--limit 1` on the same fixture, with the other `Inside` entries omitted:
 
 ```json
 {
@@ -105,12 +128,12 @@ The default is `--limit 10`. JSON, the default output, carries the full data wit
     "Start": { "Line": 4, "Column": 0 },
     "End": { "Line": 7, "Column": 8 }
   },
-  "ElapsedNs": 650165304,
-  "Share": 0.8829720873961836,
-  "Heartbeats": 3132843,
+  "ElapsedNs": 494825598,
+  "Share": 0.8814886903975326,
+  "Heartbeats": 3132846,
   "HasErrors": false,
   "Traced": {
-    "ElapsedNs": 558910421,
+    "ElapsedNs": 488916088,
     "HasErrors": false,
     "Inside": [
       {
@@ -121,8 +144,8 @@ The default is `--limit 10`. JSON, the default output, carries the full data wit
           "End": { "Line": 6, "Column": 18 }
         },
         "Count": 1,
-        "ElapsedNs": 552499982,
-        "Share": 0.9885304715046636
+        "ElapsedNs": 482168967,
+        "Share": 0.9861998384475333
       }
     ]
   }
@@ -133,12 +156,12 @@ The default is `--limit 10`. JSON, the default output, carries the full data wit
 
 Options:
 
-- `--project-dir DIR` measures now. `--paths PATH ...` and `--jobs N` select files and parallel workers as in `record-profile`.
+- `--project-dir DIR` measures now. `--paths PATH ...` and `--jobs N` select files and parallel workers as in `record-profile`. `--file-timeout-seconds N` applies to each file in both passes.
 - `--profile file://profile.json` ranks an existing `--detail none` recording without measuring. It prints the ranking that measuring would print for that recording, without the breakdown.
-- `--profile file://profile.json --project-dir DIR` resumes from an untraced checkpoint and measures only the traced breakdown. The profile must have synchronous, detail-none conditions and the same toolchain as the project; every recorded file's source hash must match. `--jobs` controls tracing; `--paths` isn't accepted because the checkpoint selects the files.
+- `--profile file://profile.json --project-dir DIR` resumes from an untraced checkpoint and measures only the traced breakdown. The profile must have synchronous, detail-none conditions and the same toolchain as the project; every recorded file's source hash must match. `--jobs` and `--file-timeout-seconds` control tracing; `--paths` isn't accepted because the checkpoint selects the files.
 - `--detail none|steps` turns the breakdown off or on. It defaults to `steps` with `--project-dir`; `--profile` alone accepts only `none`.
 
-Give `--project-dir`, `--profile` or both; otherwise the exit code is 252. Together they require `--detail steps` (the default). Files with errors in the untraced pass are reported on standard error, counted in `FilesWithErrors` and make the exit code 254. Errors in the traced pass also return 254 but do not discard the ranking (tracing raises heartbeats, so a proof close to `maxHeartbeats` can fail there). If the traced pass fails before producing a row's breakdown, JSON omits `Traced` for that row and text and table show `-` in its place. Traced rows match by path and command start after checking the source hash. An errored traced command may lack the original declaration name; the listing retains the untraced key, name and ranking and marks `Traced.HasErrors=true`. Changed source and different keys on error-free traced commands are rejected.
+Give `--project-dir`, `--profile` or both; otherwise the exit code is 252. Together they require `--detail steps` (the default). Files with errors in the untraced pass are reported on standard error, counted in `FilesWithErrors` and make the exit code 254. Errors in the traced pass also return 254 but do not discard the ranking (tracing raises heartbeats, so a proof close to `maxHeartbeats` can fail there). If the traced pass fails before producing a row's breakdown, JSON omits `Traced` for that row and text and table show `-` in its place. If a breakdown has errors, text and table add `(incomplete)` to it. Traced rows match by path and command start after checking the source hash. An errored traced command may lack the original declaration name; the listing retains the untraced key, name and ranking and marks `Traced.HasErrors=true`. Changed source and different keys on error-free traced commands are rejected.
 
 ### Mathlib checkpoints
 
@@ -185,21 +208,23 @@ nix run github:conao3/rust-leanwake -- profile list-commands \
 ```
 
 ```text
-0.60 s in 12 commands and 1 file; the 3 listed take 90.2%
+0.17 s in 12 commands and 1 file; the 3 listed take 86.9%
 Seconds  Share  Location       Declaration                                Heartbeats
-   0.39  65.3%  Steps.lean:3   repeated                                        34230
-   0.11  18.0%  Steps.lean:22  _aux_Steps___elabRules_tacticLocalClose_1      421099
-   0.04   7.0%  Steps.lean:27  simplifyMany                                    84502
+   0.10  59.4%  Steps.lean:3   repeated                                        34233
+   0.04  22.1%  Steps.lean:22  _aux_Steps___elabRules_tacticLocalClose_1      421102
+   0.01   5.4%  Steps.lean:27  simplifyMany                                    84505
 ```
 
 ```text
-ElapsedNs	Heartbeats	Path	Key	HasErrors
-155421449	34230	Steps.lean	repeated	false
-37321254	421099	Steps.lean	_aux_Steps___elabRules_tacticLocalClose_1	false
-7383216	50440	Steps.lean	heavy	false
+ElapsedNs  Heartbeats  Path        Key                                        HasErrors
+100124209       34233  Steps.lean  repeated                                   false
+ 37248589      421102  Steps.lean  _aux_Steps___elabRules_tacticLocalClose_1  false
+  9134710       84505  Steps.lean  simplifyMany                               false
 ```
 
-`list-commands` lists commands in descending elapsed time with their heartbeats; its JSON output carries each command's full record. By default, recording selects Lake's default target modules and their transitive imports inside the project. Use `--paths File.lean Directory` to choose files and directory trees relative to the project root. Hidden paths and symbolic links are excluded. Dependencies are prepared serially, then up to `--jobs` files are measured concurrently; the default is 1 worker.
+`list-commands` lists commands in descending elapsed time with their heartbeats; its JSON output carries each command's full record. By default, recording selects Lake's default target modules and their transitive imports inside the project. Use `--paths File.lean Directory` to choose files and directory trees relative to the project root. Hidden paths and symbolic links are excluded, and each `--paths` argument skipped for this reason is reported on standard error. Dependencies are prepared serially, then up to `--jobs` files are measured concurrently; the default is the number of available CPUs, at most 4. Use `--jobs 1` when elapsed times matter more than recording time. When standard error is a terminal, a progress line follows each measured file.
+
+`--file-timeout-seconds N` stops a file whose measurement exceeds N seconds, records it with `HasErrors` and continues with the other files. There is no limit by default.
 
 ```sh
 nix run github:conao3/rust-leanwake -- profile list-files \
@@ -207,13 +232,13 @@ nix run github:conao3/rust-leanwake -- profile list-files \
 ```
 
 ```text
-Path	Module	Commands	Heartbeats	ElapsedNs	HasErrors
-Steps.lean	Steps	12	708097	224743642	false
+Path        Module  Commands  Heartbeats  ElapsedNs  HasErrors
+Steps.lean  Steps         12      708133  168551042  false
 ```
 
 Use `--module NAME` to match an exact Lean module name in `list-commands` or `list-files`. Both accept an inclusive `--min-ms N` (whole milliseconds) and `--min-heartbeats N` (raw heartbeats). For `list-commands`, all filters apply before `--limit`; equal elapsed times are ordered by path and key. For `list-files`, the thresholds apply to the sum of all commands in a file, excluding imports. Filters do not change the underlying profile.
 
-`--output-file` writes a JSON profile and leaves standard output empty. Without it, the profile is written to standard output; `--output text|table` selects a file summary instead. An error in 1 source is recorded with `HasErrors`; independent files continue. A process supervisor stops each subprocess group after completion or failure and when the host exits, including SIGINT, SIGTERM and SIGKILL. Processes deliberately detached into a separate process group are outside this lifecycle.
+`--output-file` writes a JSON profile and leaves standard output empty. Without it, the profile is written to standard output; `--output text|table` prints a file summary instead and warns that the profile is not saved. An error in 1 source is recorded with `HasErrors`; independent files continue. A process supervisor stops each subprocess group after completion or failure and when the host exits, including SIGINT, SIGTERM and SIGKILL. Processes deliberately detached into a separate process group are outside this lifecycle.
 
 ## Compare
 
@@ -228,17 +253,17 @@ nix run github:conao3/rust-leanwake -- profile compare-profiles \
 
 ```text
 Regressed: 0  Improved: 0  Unchanged: 12  Added: 0  Removed: 0
-Heartbeats: 708097 -> 708097; thresholds: > 1000 heartbeats and > 1%
-Status	BaseHeartbeats	HeadHeartbeats	DeltaHeartbeats	Path	Key
+Heartbeats: 708133 -> 708133; thresholds: > 1000 heartbeats and > 1%
+Status  BaseHeartbeats  HeadHeartbeats  DeltaHeartbeats  Path  Key
 ```
 
-Changing the fixture's `heavy` theorem from `(List.range 100).length = 100` to `(List.range 300).length = 300` and recording again produces the following comparison, with exit code 254:
+Changing the fixture's `heavy` theorem from `(List.range 100).length = 100` to `(List.range 300).length = 300` and recording again produces the following comparison, with exit code 253:
 
 ```text
 Regressed: 1  Improved: 0  Unchanged: 11  Added: 0  Removed: 0
-Heartbeats: 708097 -> 785298; thresholds: > 1000 heartbeats and > 1%
-Status	BaseHeartbeats	HeadHeartbeats	DeltaHeartbeats	Path	Key
-regressed	50440	127641	77201	Steps.lean	heavy
+Heartbeats: 708133 -> 785334; thresholds: > 1000 heartbeats and > 1%
+Status     BaseHeartbeats  HeadHeartbeats  DeltaHeartbeats  Path        Key
+regressed           50443          127644            77201  Steps.lean  heavy
 ```
 
 Commands are matched by `(Path, Key)` and classified as `regressed`, `improved`, `unchanged`, `added` or `removed`. Comparison uses heartbeats, which are far more repeatable than elapsed time. A regression must satisfy both strict inequalities:
@@ -248,9 +273,11 @@ head - base > absolute-threshold-heartbeats
 (head - base) * 100 > base * relative-threshold-percent
 ```
 
-Defaults are **1,000 heartbeats and 1%**. Improvement uses the same rule with base and head exchanged. Thresholds are nonnegative 64-bit integers; intermediate products and totals use arbitrary precision natural numbers. Equality at either threshold is unchanged. Added or removed commands alone don't fail CI.
+Defaults are **1,000 heartbeats and 1%**. Improvement uses the same rule with base and head exchanged. Thresholds are nonnegative 64-bit integers; intermediate products and totals use arbitrary precision natural numbers. Equality at either threshold is unchanged. Added or removed commands alone don't fail CI by default.
 
-JSON output contains `Summary`, `Thresholds` and `Commands`. Unchanged rows are omitted; regressions come first, sorted by descending heartbeat increase. Missing counts are null, with zero used for their delta. The displayed range comes from head, or base for removals. Differing toolchains or conditions, unsupported schema versions, errored profiles and duplicate `(Path, Key)` identities are rejected before comparison results are emitted. Detail steps comparisons use command totals, not sums of trace nodes.
+A renamed or new command is `added`, so its cost has no base to compare with. `--added-threshold-heartbeats N` also fails the comparison when an added command takes more than N heartbeats. `Summary.AddedOverThreshold` counts those commands, and `Thresholds.AddedThresholdHeartbeats` is null without the option.
+
+JSON output contains `Summary`, `Thresholds` and `Commands`. Unchanged rows are omitted; regressions come first, sorted by descending heartbeat increase. Missing counts are null, with zero used for their delta. The displayed range comes from head, or base for removals. Differing toolchains or conditions, unsupported schema versions, errored profiles and duplicate `(Path, Key)` identities are rejected before comparison results are emitted. Profiles recorded by different leanwake versions are compared with a warning on standard error. Detail steps comparisons use command totals, not sums of trace nodes.
 
 Rust groups commands by `(Path, Key)` before calling the Lean rules. Since duplicate identities are rejected, the recursive matcher receives at most one command per side in each group. Aggregation uses a tail-recursive fold. The integration suite also compares one file containing 20,000 commands in reverse order on the standard process stack.
 
@@ -284,7 +311,7 @@ jobs:
       - run: ./leanwake/bin/leanwake profile compare-profiles --base-profile file://base.json --head-profile file://head.json --output table
 ```
 
-Generate an [Actions lockfile](https://github.com/github/gh-actions-lock) for the workflow to pin its action tags to commits. The CLI returns 254 if a regression is found, causing the comparison step to fail.
+Generate an [Actions lockfile](https://github.com/github/gh-actions-lock) for the workflow to pin its action tags to commits. The CLI returns 253 if a regression is found, causing the comparison step to fail. Recording and profile errors return 254, so a script can tell them apart.
 
 ## Inspect steps
 
@@ -298,19 +325,19 @@ nix run github:conao3/rust-leanwake -- profile list-steps \
 ```
 
 ```text
-ElapsedNs	Depth	Range	Class	Kind
-234794706	0	3:0-6:28	Elab.command	-
-228961345	1	-	Elab.def.processPreDef	-
-228768432	2	-	addDecl	-
-3230632	1	-	Elab.definition.header	-
-2756877	2	-	Elab.step	-
-2720898	3	-	Elab.step	-
-2671615	4	-	Elab.app.args	-
-1834465	5	-	Elab.step	-
-1821430	6	-	Elab.step	-
-1798013	7	-	Elab.step	-
-1785936	1	-	Elab.definition.value	-
-1596162	2	-	Elab.step	-
+ElapsedNs  Depth  Range     Class                   Kind
+102893958      0  3:0-6:28  Elab.command            -
+ 96626330      1  -         Elab.def.processPreDef  -
+ 96481519      2  -         addDecl                 -
+  3503351      1  -         Elab.definition.header  -
+  3114731      2  -         Elab.step               -
+  3078040      3  -         Elab.step               -
+  3035969      4  -         Elab.app.args           -
+  2230117      1  -         Elab.definition.value   -
+  2037675      2  -         Elab.step               -
+  2021880      5  -         Elab.step               -
+  2009296      3  4:2-6:28  Leanwake.tactic         Lean.Parser.Tactic.tacticSeq
+  2006645      6  -         Elab.step               -
 ```
 
 Each command's `Steps` is a trace forest. Nodes contain `Class`, `ElapsedNs`, `Range` and `Children`; tactic nodes also contain `Kind`, the Lean syntax kind. Capture uses `trace.profiler.useHeartbeats=false`, so node times come from Lean's monotonic clock. `Leanwake.tactic` nodes preserve syntax positions by wrapping tactic elaborators, including newly registered elaborators in the measured file. 2 occurrences of the same tactic on different lines remain distinct. Macro expansion may produce several nested nodes at the same source range. Nodes without retained source syntax have a null range.
@@ -365,9 +392,19 @@ The source is [`src/rules.rs`](src/rules.rs). Run `make sync` after editing it. 
 | `summary_acc_regressed`, `summary_regressed` | The fold's regression total equals the initial count plus the number of regressed rows. |
 | `summary_acc_counts`, `summary_counts` | Improved, unchanged, added and removed counts equal their initial counts plus the numbers of rows with those statuses. |
 | `summary_acc_heartbeats`, `summary_heartbeats` | Base and head totals equal their initial totals plus the heartbeat sums of the respective present entries. |
-| `failure_iff_regression` | Failure holds exactly when a regression exists. |
+| `failure_iff_regression` | `failed` holds exactly when a regression exists. |
+| `exceedsAdded_iff` | A row exceeds the added threshold iff it is added, a threshold is given and its heartbeats are strictly greater. |
+| `addedOver_none`, `addedOver_monotone` | Without a threshold no added row counts, and raising the threshold can't increase the count. |
+| `gate_iff` | The comparison fails exactly when a regression exists or an added row exceeds the threshold. |
 
-`make check` builds the extracted Lean with `lake -d .leanfran/rust/workspace build LeanRustEmbed --wfail`. Leankeel checks `.leanfran/rust/workspace/LeanRustGen/Embed` using `leankeel.toml`, which denies `sorry`, custom axioms, dependencies on non-standard axioms, `unsafe` declarations, `@[extern]`, and `@[implemented_by]`. The check also audits the axioms of all 28 theorems, verifies byte-for-byte agreement with the generated Rust, checks that five deliberately broken implementations compile without theorems and fail proof checking, and runs 120 differential cases between Lean and the CLI. Proofs cover the comparison definitions, while integration tests exercise file selection, native measurement and the host boundary.
+The proofs cover the comparison definitions. These parts are trusted without a proof:
+
+- Lean's kernel and the axioms `propext`, `Classical.choice` and `Quot.sound`.
+- Leanfran's translation from Lean to Rust, its runtime, and the Rust compiler.
+- The Rust host: profile parsing, rejection of duplicate identities, grouping by `(Path, Key)`, sorting and output.
+- The native adapter and Lean's heartbeat counter, which produce the recorded numbers.
+
+`make check` tests this boundary. It builds the extracted Lean with warnings as errors, runs Leankeel with [`leankeel.toml`](leankeel.toml), audits the axioms of all 32 theorems, compares the generated Rust byte for byte, checks that 6 deliberately broken implementations fail proof checking, and runs 120 differential cases between Lean and the CLI. Integration tests exercise file selection, native measurement and the host.
 
 ## Profile format
 
@@ -425,23 +462,24 @@ With `Detail=steps`, every command additionally has `Steps: [...]`, whose nodes 
 
 | Code | Meaning |
 | ---: | --- |
-| 0 | Successful listing or recording, or a comparison without regressions. |
+| 0 | Successful listing or recording, or a comparison that passes its thresholds. |
 | 252 | Invalid command syntax or parameter, including malformed input JSON and `list-hotspots` without either `--project-dir` or `--profile`. |
-| 254 | Project/source error, incompatible or invalid profile, unknown step selection, or detected regression. |
+| 253 | `compare-profiles` found a regression, or an added command over `--added-threshold-heartbeats`. |
+| 254 | Project/source error, file timeout, incompatible or invalid profile, or unknown step selection. |
 | 255 | Host I/O failure, missing runtime configuration, or invalid adapter protocol. |
 
 ## Limitations
 
-- The project must declare `leanprover/lean4:v4.35.0`. Recordings from different toolchains can't be compared.
+- The project must declare `leanprover/lean4:v4.35.0`; `lean-toolchain` can omit the `leanprover/lean4:` or `v` prefix. Recordings from different toolchains can't be compared.
 - Lake's module setup, options, plugins and `-Dname=value` arguments are supported. Other `weakLeanArgs` or `moreLeanArgs` are rejected explicitly.
 - Measurements are top-level command costs. A command introducing multiple declarations has 1 cost and a list of names. leanwake doesn't split it into individual kernel declarations.
 - Elapsed time depends on machine load; the shares and the order of clearly separated declarations are more stable than the absolute times. Declarations with similar times can change places between runs.
-- The breakdown covers time inside tactic nodes, or the self time of trace classes for declarations without tactics. Work outside them, such as the kernel check of a finished tactic proof, appears only as the part of the share that the listed entries don't cover.
+- The breakdown covers retained trace nodes. Work outside them appears only as the part of the share that the listed entries don't cover.
 - Trace locations depend on retained syntax. Generated tactic syntax can share its macro call's range, and many internal trace classes have no position.
 - Very detailed recordings can require substantial memory and disk space. The output threshold reduces retained JSON, but all trace capture still runs.
 - Synchronous elaboration (`Elab.async=false`) in Lean 4.35.0 fails on 40 of the 8,625 files in Mathlib v4.35.0 that Lake builds cleanly in asynchronous mode (reproducible with `lean -DElab.async=false --setup ...`); commands after each failure in those files are missing or marked errored, as recorded in [`results/mathlib-v4.35.0/README.md`](results/mathlib-v4.35.0/README.md).
 - Time-based regression gates, graphs and cross-toolchain comparison are outside this release's validated scope.
-- Linux is exercised in the integration tests. The flake defines an Apple Silicon package, but macOS execution hasn't been validated.
+- The full check runs on Linux. For Apple Silicon, CI only runs `nix build`, which includes the integration tests that aren't specific to Linux.
 
 ## Related tools
 
@@ -457,9 +495,9 @@ lean-source-profiler and leanprof also measure declaration and tactic time. lean
 
 `nix develop --command make audit` runs leanassay at
 `da091b2d76c449ecb2894de1e7f9650c5a2edb0f` on the generated comparison functions.
-The audit checks 94 mutants across 10 functions (79 killed, 5 equivalent, 10 stillborn),
+The audit checks 114 mutants across 13 functions (96 killed, 5 equivalent, 13 stillborn),
 with zero holes and zero timeouts. The strict Lake build fails on holes and warnings. Run it after
-changing those functions or their theorems.
+changing those functions or their theorems; CI runs it when they change.
 
 ```sh
 nix develop --command make check

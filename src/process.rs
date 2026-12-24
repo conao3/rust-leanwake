@@ -5,6 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 pub static DEBUG: AtomicBool = AtomicBool::new(false);
 
@@ -23,15 +24,31 @@ impl Drop for ChildGuard {
     }
 }
 
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+pub struct Finished {
+    pub output: Output,
+    pub timed_out: bool,
+}
+
 pub fn run(command: &mut Command, input: Option<&[u8]>) -> Result<Output> {
-    run_inner(command, input, false)
+    run_inner(command, input, false, None).map(|finished| finished.output)
 }
 
-pub fn run_redirected(command: &mut Command, input: Option<&[u8]>) -> Result<Output> {
-    run_inner(command, input, true)
+pub fn run_redirected(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    timeout: Option<Duration>,
+) -> Result<Finished> {
+    run_inner(command, input, true, timeout)
 }
 
-fn run_inner(command: &mut Command, input: Option<&[u8]>, redirect_stdout: bool) -> Result<Output> {
+fn run_inner(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    redirect_stdout: bool,
+    timeout: Option<Duration>,
+) -> Result<Finished> {
     if DEBUG.load(Ordering::Relaxed) {
         eprintln!("leanwake: {command:?}");
     }
@@ -110,17 +127,41 @@ fn run_inner(command: &mut Command, input: Option<&[u8]>, redirect_stdout: bool)
             let mut bytes = Vec::new();
             stderr.read_to_end(&mut bytes).map(|_| bytes)
         });
-        let status = (|| -> std::io::Result<_> {
-            if let Some(mut stdin) = child.0.stdin.take()
-                && let Some(input) = input
-            {
-                stdin.write_all(input)?;
+        let stdin = child.0.stdin.take();
+        let writer = scope.spawn(move || match (stdin, input) {
+            (Some(mut stdin), Some(input)) => stdin.write_all(input),
+            _ => Ok(()),
+        });
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let mut timed_out = false;
+        let status = loop {
+            let Some(deadline) = deadline else {
+                break child.0.wait();
+            };
+            match child.0.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() >= deadline => {
+                    timed_out = true;
+                    child.1.take();
+                    break child.0.wait();
+                }
+                Ok(None) => std::thread::sleep(POLL_INTERVAL),
+                Err(error) => break Err(error),
             }
-            child.0.wait()
-        })();
+        };
         if status.is_err() {
             child.stop();
         }
+        let written = writer
+            .join()
+            .map_err(|_| Error::internal("stdin writer panicked"))?;
+        let status = match written {
+            Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+                child.stop();
+                Err(error)
+            }
+            _ => status,
+        };
         let stdout = out
             .join()
             .map_err(|_| Error::internal("stdout reader panicked"))??;
@@ -130,10 +171,13 @@ fn run_inner(command: &mut Command, input: Option<&[u8]>, redirect_stdout: bool)
         if DEBUG.load(Ordering::Relaxed) && !stderr.is_empty() {
             eprint!("{}", String::from_utf8_lossy(&stderr));
         }
-        Ok(Output {
-            status: status?,
-            stdout,
-            stderr,
+        Ok(Finished {
+            output: Output {
+                status: status?,
+                stdout,
+                stderr,
+            },
+            timed_out,
         })
     })
 }
