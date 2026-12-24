@@ -25,20 +25,67 @@ fn install_signal_handlers() -> io::Result<()> {
     Ok(())
 }
 
-struct Group(Child, bool);
+struct Group {
+    child: Child,
+    pgid: libc::pid_t,
+    status: Option<ExitStatus>,
+    stopped: bool,
+}
 
 impl Group {
+    fn new(child: Child) -> Self {
+        let pgid = child.id() as libc::pid_t;
+        Self {
+            child,
+            pgid,
+            status: None,
+            stopped: false,
+        }
+    }
+
+    fn kill_group(&self) -> io::Result<()> {
+        if unsafe { libc::kill(-self.pgid, libc::SIGKILL) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn stop(&mut self) -> io::Result<ExitStatus> {
-        if self.1 {
-            return self.0.wait();
+        if self.stopped {
+            return match self.status {
+                Some(status) => Ok(status),
+                None => self.child.wait(),
+            };
         }
-        if unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) } != 0
-            && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-        {
-            return Err(io::Error::last_os_error());
+        // Reap an already-exited leader before signaling the process group; macOS returns EPERM
+        // when kill(-pgid, SIGKILL) targets a process group whose leader is an unreaped zombie.
+        if self.status.is_none() {
+            self.status = self.child.try_wait()?;
         }
-        let status = self.0.wait()?;
-        self.1 = true;
+        if let Err(error) = self.kill_group() {
+            match (error.raw_os_error(), self.status) {
+                (Some(libc::EPERM), None) => {
+                    let Some(status) = self.child.try_wait()? else {
+                        return Err(error);
+                    };
+                    self.status = Some(status);
+                    self.kill_group()?;
+                }
+                _ => return Err(error),
+            }
+        }
+        let status = match self.status {
+            Some(status) => status,
+            None => {
+                let status = self.child.wait()?;
+                self.status = Some(status);
+                status
+            }
+        };
+        self.stopped = true;
         Ok(status)
     }
 }
@@ -74,35 +121,13 @@ fn supervise() -> io::Result<ExitStatus> {
     }
     let control = unsafe { OwnedFd::from_raw_fd(fd) };
     install_signal_handlers()?;
-    let mut group = Group(
-        Command::new(program).args(args).process_group(0).spawn()?,
-        false,
-    );
+    let mut group = Group::new(Command::new(program).args(args).process_group(0).spawn()?);
     loop {
         if STOPPED.load(Ordering::Relaxed) {
             return group.stop();
         }
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        if unsafe {
-            libc::waitid(
-                libc::P_PID,
-                group.0.id() as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        } != 0
-        {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        #[cfg(target_os = "linux")]
-        let completed = unsafe { info.si_pid() } != 0;
-        #[cfg(not(target_os = "linux"))]
-        let completed = info.si_pid != 0;
-        if completed {
+        if let Some(status) = group.child.try_wait()? {
+            group.status = Some(status);
             return group.stop();
         }
         let mut poll = libc::pollfd {
