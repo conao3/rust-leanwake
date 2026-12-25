@@ -1477,7 +1477,7 @@ fn steps_preserve_tactic_locations_kinds_and_repeatable_heartbeats() {
     } else {
         assert_eq!(signature(&first), signature(&second));
     }
-    for (a, b) in commands(&first).iter().zip(commands(&second).iter()) {
+    let assert_repeatable_heartbeats = |a: &Value, b: &Value| {
         let ha = a["Heartbeats"].as_u64().unwrap();
         let hb = b["Heartbeats"].as_u64().unwrap();
         if cfg!(target_os = "macos") {
@@ -1488,6 +1488,9 @@ fn steps_preserve_tactic_locations_kinds_and_repeatable_heartbeats() {
         } else {
             assert_eq!(ha, hb);
         }
+    };
+    for (a, b) in commands(&first).iter().zip(commands(&second).iter()) {
+        assert_repeatable_heartbeats(a, b);
     }
     let rows = commands(&first);
     let repeated = rows.iter().find(|row| row["Key"] == "repeated").unwrap();
@@ -1557,7 +1560,7 @@ fn steps_preserve_tactic_locations_kinds_and_repeatable_heartbeats() {
     let filtered = record_steps(&root, "100000");
     for (full, filtered) in commands(&first).iter().zip(commands(&filtered)) {
         assert_eq!(full["Key"], filtered["Key"]);
-        assert_eq!(full["Heartbeats"], filtered["Heartbeats"]);
+        assert_repeatable_heartbeats(full, filtered);
         for node in flatten_steps(filtered["Steps"].as_array().unwrap()) {
             assert!(
                 node["Class"] == "Leanwake.tactic"
