@@ -57,7 +57,27 @@
               lean
               pkgs.makeWrapper
             ];
-            buildPhase = "lake build";
+            dontStrip = pkgs.stdenv.hostPlatform.isDarwin;
+            buildPhase = ''
+              lake build
+            ''
+            + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+              $CC -o .lake/build/bin/leanwake-adapter \
+                .lake/build/ir/Main.c.o.export \
+                .lake/build/ir/Sha256.c.o.export \
+                -L${lean}/lib/lean \
+                -Wl,-rpath,${lean}/lib/lean \
+                -Wl,-export_dynamic \
+                -lleanshared -lleanshared_2 -lleanshared_1 -lInit_shared \
+                -lc++
+              $CC -o .lake/build/bin/leanwake-project \
+                .lake/build/ir/Project.c.o.export \
+                -L${lean}/lib/lean \
+                -Wl,-rpath,${lean}/lib/lean \
+                -Wl,-export_dynamic \
+                -lLake_shared -lleanshared -lleanshared_2 -lleanshared_1 -lInit_shared \
+                -lc++
+            '';
             installPhase = ''
               install -Dm755 .lake/build/bin/leanwake-adapter $out/bin/leanwake-adapter
               install -Dm755 .lake/build/bin/leanwake-project $out/bin/leanwake-project

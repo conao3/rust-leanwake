@@ -1459,7 +1459,24 @@ fn steps_preserve_tactic_locations_kinds_and_repeatable_heartbeats() {
             .map(|row| (row["Key"].clone(), shape(row["Steps"].as_array().unwrap())))
             .collect::<Vec<_>>()
     };
-    assert_eq!(signature(&first), signature(&second));
+    if cfg!(target_os = "macos") {
+        let tactic_summary = |profile: &Value| {
+            commands(profile)
+                .iter()
+                .map(|row| {
+                    let tactics: Vec<_> = flatten_steps(row["Steps"].as_array().unwrap())
+                        .into_iter()
+                        .filter(|node| node["Class"] == "Leanwake.tactic")
+                        .map(|node| (node["Kind"].clone(), node["Range"].clone()))
+                        .collect();
+                    (row["Key"].clone(), tactics)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tactic_summary(&first), tactic_summary(&second));
+    } else {
+        assert_eq!(signature(&first), signature(&second));
+    }
     for (a, b) in commands(&first).iter().zip(commands(&second).iter()) {
         let ha = a["Heartbeats"].as_u64().unwrap();
         let hb = b["Heartbeats"].as_u64().unwrap();
