@@ -62,7 +62,18 @@ fn parent_pid(pid: i32) -> i32 {
         .unwrap()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn parent_pid(pid: i32) -> i32 {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+    };
+    assert_eq!(read, size);
+    info.pbi_ppid as i32
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn parent_pid(pid: i32) -> i32 {
     let output = Command::new("ps")
         .args(["-o", "ppid=", "-p", &pid.to_string()])
@@ -86,7 +97,20 @@ fn executable_name(pid: i32) -> String {
         .into_owned()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn executable_name(pid: i32) -> String {
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    assert!(len > 0);
+    let path = String::from_utf8_lossy(&buf[..len as usize]);
+    Path::new(path.as_ref())
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn executable_name(pid: i32) -> String {
     let output = Command::new("ps")
         .args(["-o", "comm=", "-p", &pid.to_string()])
