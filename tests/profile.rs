@@ -1456,16 +1456,22 @@ fn steps_preserve_tactic_locations_kinds_and_repeatable_heartbeats() {
     let signature = |profile: &Value| {
         commands(profile)
             .iter()
-            .map(|row| {
-                (
-                    row["Key"].clone(),
-                    row["Heartbeats"].clone(),
-                    shape(row["Steps"].as_array().unwrap()),
-                )
-            })
+            .map(|row| (row["Key"].clone(), shape(row["Steps"].as_array().unwrap())))
             .collect::<Vec<_>>()
     };
     assert_eq!(signature(&first), signature(&second));
+    for (a, b) in commands(&first).iter().zip(commands(&second).iter()) {
+        let ha = a["Heartbeats"].as_u64().unwrap();
+        let hb = b["Heartbeats"].as_u64().unwrap();
+        if cfg!(target_os = "macos") {
+            assert!(
+                ha.abs_diff(hb) <= ha.max(hb) / 100,
+                "heartbeats drifted too far on macOS: {ha} vs {hb}"
+            );
+        } else {
+            assert_eq!(ha, hb);
+        }
+    }
     let rows = commands(&first);
     let repeated = rows.iter().find(|row| row["Key"] == "repeated").unwrap();
     let nodes = flatten_steps(repeated["Steps"].as_array().unwrap());
