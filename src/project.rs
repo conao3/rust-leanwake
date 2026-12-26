@@ -557,6 +557,30 @@ fn supported_toolchain(text: &str) -> bool {
     release.strip_prefix('v').unwrap_or(release) == "4.35.0"
 }
 
+#[derive(Default)]
+pub struct LeanMetadata {
+    version: Option<String>,
+    sysroot: Option<String>,
+}
+
+impl LeanMetadata {
+    fn version(&mut self) -> Result<String> {
+        if let Some(version) = &self.version {
+            return Ok(version.clone());
+        }
+        let version = check_lean_version()?;
+        self.version = Some(version.clone());
+        Ok(version)
+    }
+
+    fn sysroot(&mut self) -> Result<Option<&str>> {
+        if self.sysroot.is_none() {
+            self.sysroot = lean_sysroot()?;
+        }
+        Ok(self.sysroot.as_deref())
+    }
+}
+
 fn lean_sysroot() -> Result<Option<String>> {
     if std::env::var_os("LEAN_SYSROOT").is_some() {
         return Ok(None);
@@ -642,7 +666,11 @@ fn run_workers<T: Send, F: Fn(usize) -> Result<T> + Sync>(
     results.into_iter().map(|(_, result)| result).collect()
 }
 
-pub fn record(options: &Record, targets: Option<&Targets>) -> Result<Profile> {
+pub fn record(
+    lean: &mut LeanMetadata,
+    options: &Record,
+    targets: Option<&Targets>,
+) -> Result<Profile> {
     let root = resolve_project_root(&options.project_dir)?;
     let adapter_raw = PathBuf::from(std::env::var_os("LEANWAKE_ADAPTER").ok_or_else(|| {
         Error::internal(
@@ -667,9 +695,8 @@ pub fn record(options: &Record, targets: Option<&Targets>) -> Result<Profile> {
             helper.display()
         )));
     }
-    let version = check_lean_version()?;
-    let sysroot = lean_sysroot()?;
-    let (files, environment) = prepare(options, &root, &helper, sysroot.as_deref())?;
+    let version = lean.version()?;
+    let (files, environment) = prepare(options, &root, &helper, lean.sysroot()?)?;
     let response_dir = ResponseDir::create()?;
     let ctx = MeasureContext {
         root: &root,
@@ -708,9 +735,13 @@ pub fn record(options: &Record, targets: Option<&Targets>) -> Result<Profile> {
     })
 }
 
-pub fn validate_checkpoint(profile: &Profile, project_dir: &Path) -> Result<()> {
+pub fn validate_checkpoint(
+    lean: &mut LeanMetadata,
+    profile: &Profile,
+    project_dir: &Path,
+) -> Result<()> {
     let root = resolve_project_root(project_dir)?;
-    let version = check_lean_version()?;
+    let version = lean.version()?;
     if profile.toolchain != version {
         return Err(Error::target(
             "--profile: Toolchain differs from project Lean",

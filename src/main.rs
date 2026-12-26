@@ -171,7 +171,8 @@ fn run(cli: Cli) -> Result<u8> {
             } else {
                 None
             };
-            let record_result = project::record(&options, None);
+            let record_result =
+                project::record(&mut project::LeanMetadata::default(), &options, None);
             let profile = match record_result {
                 Ok(profile) => profile,
                 Err(error) => {

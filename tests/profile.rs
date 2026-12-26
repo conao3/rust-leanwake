@@ -2104,6 +2104,42 @@ fn assert_shares(listing: &Value) {
 }
 
 #[test]
+fn hotspots_query_lean_metadata_once_across_passes() {
+    let (root, _) = hotspots_fixture();
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let log = root.join("queries");
+    let shell = Command::new("sh")
+        .args(["-c", "command -v sh"])
+        .output()
+        .unwrap();
+    assert_code(&shell, 0);
+    common::executable(
+        &bin.join("lean"),
+        format!(
+            "#!{}\ncase \"$1\" in --version|--print-prefix) echo \"$1\" >> \"$QUERY_LOG\";; esac\nPATH=\"$REAL_PATH\" exec lean \"$@\"\n",
+            String::from_utf8(shell.stdout).unwrap().trim()
+        ).as_bytes(),
+    );
+    let path = std::env::var_os("PATH").unwrap();
+    let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
+    let output = Command::new(env!("CARGO_BIN_EXE_leanwake"))
+        .args(["profile", "list-hotspots", "--limit", "1", "--project-dir"])
+        .arg(&root)
+        .env_remove("LEAN_SYSROOT")
+        .env("QUERY_LOG", &log)
+        .env("REAL_PATH", &path)
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .output()
+        .unwrap();
+    assert_code(&output, 0);
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "--version\n--print-prefix\n"
+    );
+}
+
+#[test]
 fn hotspots_rank_the_slow_declaration_and_its_dominant_tactic() {
     let (root, _) = hotspots_fixture();
     let dir = root.to_str().unwrap();

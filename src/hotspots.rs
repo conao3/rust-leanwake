@@ -88,23 +88,6 @@ fn range_key(range: &Range) -> RangeKey {
     )
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Ranges {
-    Empty,
-    One(RangeKey),
-    Many,
-}
-
-impl Ranges {
-    fn join(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Empty, other) | (other, Self::Empty) => other,
-            (Self::One(a), Self::One(b)) if a == b => self,
-            _ => Self::Many,
-        }
-    }
-}
-
 fn tactic_range(step: &Step) -> Option<&Range> {
     if step.class == TACTIC {
         step.range.as_ref()
@@ -113,65 +96,84 @@ fn tactic_range(step: &Step) -> Option<&Range> {
     }
 }
 
+struct IndexedStep<'a> {
+    step: &'a Step,
+    uniform_end: usize,
+}
+
+fn index_subtrees(steps: &[Step]) -> Vec<IndexedStep<'_>> {
+    let mut nodes = Vec::new();
+    let mut stack = Vec::new();
+    let mut siblings = steps;
+    let mut last_range = None;
+    let mut range_run_start = 0;
+    loop {
+        if let Some((step, rest)) = siblings.split_first() {
+            let index = nodes.len();
+            if let Some(range) = tactic_range(step)
+                && last_range != Some(range)
+            {
+                last_range = Some(range);
+                range_run_start = index;
+            }
+            nodes.push(IndexedStep {
+                step,
+                uniform_end: index + 1,
+            });
+            if step.children.is_empty() {
+                siblings = rest;
+            } else {
+                stack.push((index, rest));
+                siblings = &step.children;
+            }
+        } else if let Some((index, rest)) = stack.pop() {
+            nodes[index].uniform_end = if index >= range_run_start {
+                nodes.len()
+            } else {
+                0
+            };
+            siblings = rest;
+        } else {
+            break;
+        }
+    }
+
+    nodes
+}
+
 fn inside(steps: &[Step], total: u64) -> Vec<Inside> {
-    let mut nodes: Vec<(&Step, Option<usize>)> = Vec::new();
-    let mut pending: Vec<_> = steps.iter().rev().map(|step| (step, None)).collect();
-    while let Some((step, parent)) = pending.pop() {
-        let index = nodes.len();
-        nodes.push((step, parent));
-        pending.extend(step.children.iter().rev().map(|child| (child, Some(index))));
-    }
-    let mut below = vec![Ranges::Empty; nodes.len()];
-    let mut sizes = vec![1usize; nodes.len()];
-    for index in (0..nodes.len()).rev() {
-        let (step, parent) = nodes[index];
-        let own = tactic_range(step).map_or(Ranges::Empty, |range| Ranges::One(range_key(range)));
-        let subtree = own.join(below[index]);
-        if let Some(parent) = parent {
-            below[parent] = below[parent].join(subtree);
-            sizes[parent] += sizes[index];
-        }
-    }
-    let mut covered = vec![false; nodes.len()];
-    let mut groups: BTreeMap<(String, RangeKey), (Range, u64, u64)> = BTreeMap::new();
-    for index in 0..nodes.len() {
-        let (step, parent) = nodes[index];
-        if parent.is_some_and(|parent| covered[parent]) {
-            covered[index] = true;
-            continue;
-        }
-        let Some(range) = tactic_range(step) else {
-            continue;
-        };
-        let key = range_key(range);
-        if matches!(below[index], Ranges::Empty) || below[index] == Ranges::One(key) {
-            covered[index] = true;
-            let kind = nodes[index..index + sizes[index]]
+    let nodes = index_subtrees(steps);
+    let mut groups = BTreeMap::new();
+    let mut classes: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    let mut index = 0;
+    while index < nodes.len() {
+        let IndexedStep { step, uniform_end } = nodes[index];
+        if uniform_end != 0
+            && let Some(range) = tactic_range(step)
+        {
+            let kind = nodes[index..uniform_end]
                 .iter()
-                .map(|(node, _)| node)
+                .map(|node| node.step)
                 .find(|node| {
-                    tactic_range(node).map(range_key) == Some(key)
+                    tactic_range(node).is_some()
                         && !node
                             .kind
                             .as_deref()
                             .is_some_and(|kind| WRAPPERS.contains(&kind))
                 })
-                .unwrap_or(&step)
+                .unwrap_or(step)
                 .kind
-                .clone()
+                .as_deref()
                 .unwrap_or_default();
             let entry = groups
-                .entry((kind, key))
-                .or_insert_with(|| (range.clone(), 0, 0));
+                .entry((kind, range_key(range)))
+                .or_insert((range, 0u64, 0u64));
             entry.1 = entry.1.saturating_add(1);
             entry.2 = entry.2.saturating_add(step.elapsed_ns);
-        }
-    }
-    let mut classes: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-    for (index, (step, _)) in nodes.iter().enumerate() {
-        if covered[index] {
+            index = uniform_end;
             continue;
         }
+        index += 1;
         let children = step
             .children
             .iter()
@@ -186,8 +188,8 @@ fn inside(steps: &[Step], total: u64) -> Vec<Inside> {
         .into_iter()
         .map(|((kind, _), (range, count, elapsed_ns))| Inside {
             class: TACTIC.into(),
-            kind: Some(kind),
-            range: Some(range),
+            kind: Some(kind.to_owned()),
+            range: Some(range.clone()),
             count,
             elapsed_ns,
             share: share(elapsed_ns, total),
@@ -325,6 +327,7 @@ struct TracedFile {
 }
 
 fn trace(
+    lean: &mut project::LeanMetadata,
     options: &Hotspots,
     project_dir: &Path,
     listed: &[(&File, &Command)],
@@ -347,7 +350,7 @@ fn trace(
         step_threshold_ns: TRACED_THRESHOLD_NS,
         capture_threshold_ms: TRACED_THRESHOLD_NS / 1_000_000,
     };
-    let profile = project::record(&record, Some(&targets))?;
+    let profile = project::record(lean, &record, Some(&targets))?;
     if profile.toolchain != expected.toolchain || profile.conditions.r#async {
         return Err(Error::target(
             "traced measurement conditions differ from recording",
@@ -435,6 +438,7 @@ fn breakdown(
 }
 
 pub fn run(options: Hotspots, output: Output) -> Result<u8> {
+    let mut lean = project::LeanMetadata::default();
     let (profile, detail) = match (&options.project_dir, &options.profile) {
         (Some(project_dir), None) => {
             let record = Record {
@@ -448,7 +452,7 @@ pub fn run(options: Hotspots, output: Output) -> Result<u8> {
                 capture_threshold_ms: 0,
             };
             (
-                project::record(&record, None)?,
+                project::record(&mut lean, &record, None)?,
                 options.detail.unwrap_or(Detail::Steps),
             )
         }
@@ -479,7 +483,7 @@ pub fn run(options: Hotspots, output: Output) -> Result<u8> {
                         "--profile with --project-dir requires --detail steps",
                     ));
                 }
-                project::validate_checkpoint(&profile, project_dir)?;
+                project::validate_checkpoint(&mut lean, &profile, project_dir)?;
                 Detail::Steps
             } else {
                 Detail::None
@@ -500,7 +504,7 @@ pub fn run(options: Hotspots, output: Output) -> Result<u8> {
     let mut failed = files_with_errors > 0;
     let mut traced = match (detail, &options.project_dir) {
         (Detail::Steps, Some(project_dir)) if !listed.is_empty() => {
-            Some(trace(&options, project_dir, &listed, &profile)?)
+            Some(trace(&mut lean, &options, project_dir, &listed, &profile)?)
         }
         _ => None,
     };
@@ -585,6 +589,97 @@ mod tests {
             elapsed_ns,
             range: None,
             children,
+        }
+    }
+
+    #[test]
+    fn inside_matches_recursive_grouping_on_overlapping_ranges() {
+        fn tree(seed: &mut u64, depth: usize) -> Step {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let bits = *seed >> 32;
+            let children = (0..if depth == 0 { 0 } else { bits % 4 })
+                .map(|_| tree(seed, depth - 1))
+                .collect();
+            let elapsed = (bits >> 4) % 8;
+            let column = (bits >> 8) % 3;
+            let range = Some(span(1, column, 1, column + 4));
+            match (bits >> 12) % 6 {
+                0 => trace_node("Meta", elapsed, children),
+                1 => tactic(None, None, elapsed, children),
+                2 => tactic(None, range, elapsed, children),
+                3 => tactic(Some(WRAPPERS[0]), range, elapsed, children),
+                4 => tactic(Some("simp"), range, elapsed, children),
+                _ => tactic(Some("omega"), range, elapsed, children),
+            }
+        }
+
+        fn collect<'a>(step: &'a Step, tactics: &mut Vec<&'a Step>) {
+            if tactic_range(step).is_some() {
+                tactics.push(step);
+            }
+            for child in &step.children {
+                collect(child, tactics);
+            }
+        }
+
+        fn visit(step: &Step, entries: &mut Vec<Inside>) {
+            let mut tactics = Vec::new();
+            collect(step, &mut tactics);
+            let range = tactic_range(step)
+                .filter(|range| tactics.iter().all(|t| t.range.as_ref() == Some(range)));
+            let (kind, elapsed) = if range.is_some() {
+                let named = tactics
+                    .into_iter()
+                    .find(|t| !WRAPPERS.contains(&t.kind.as_deref().unwrap_or_default()));
+                (
+                    Some(named.unwrap_or(step).kind.clone().unwrap_or_default()),
+                    step.elapsed_ns,
+                )
+            } else {
+                let mut elapsed = step.elapsed_ns;
+                for child in &step.children {
+                    visit(child, entries);
+                    elapsed = elapsed.saturating_sub(child.elapsed_ns);
+                }
+                (None, elapsed)
+            };
+            if let Some(entry) = entries
+                .iter_mut()
+                .find(|e| e.class == step.class && e.kind == kind && e.range.as_ref() == range)
+            {
+                entry.count += 1;
+                entry.elapsed_ns += elapsed;
+            } else {
+                entries.push(Inside {
+                    class: step.class.clone(),
+                    kind,
+                    range: range.cloned(),
+                    count: 1,
+                    elapsed_ns: elapsed,
+                    share: 0.0,
+                });
+            }
+        }
+
+        let mut seed = 42;
+        for total in 0..256 {
+            let steps = [tree(&mut seed, 6), tree(&mut seed, 6)];
+            let mut expected = Vec::new();
+            for step in &steps {
+                visit(step, &mut expected);
+            }
+            for entry in &mut expected {
+                entry.share = share(entry.elapsed_ns, total);
+            }
+            expected.sort_by_key(|e| {
+                (
+                    std::cmp::Reverse(e.elapsed_ns),
+                    e.range.as_ref().map(range_key),
+                    e.kind.clone(),
+                    e.class.clone(),
+                )
+            });
+            assert_eq!(inside(&steps, total), expected);
         }
     }
 
